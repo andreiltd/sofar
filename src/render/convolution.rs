@@ -75,15 +75,15 @@ impl Engine {
 
     /// Prepare `filter` in reusable storage and install it.
     ///
-    /// 1. Validate both FIR lengths, delays, and the delay capacity before
-    ///    changing any state.
+    /// 1. Validate FIR lengths, coefficients, delays, and delay capacity
+    ///    before changing any state.
     /// 2. Take unshared storage from the spare or retired filters, allocating
     ///    only when none is available.
     /// 3. Transform the filter into that storage using the convolution's FFT
     ///    workspaces, which hold no state between partitions.
     /// 4. Install it, keeping the displaced filter as the next spare.
     pub fn set_filter(&mut self, filter: &Filter) -> Result<(), Error> {
-        let delays = self.plan.filter_delays(filter)?;
+        let delays = self.plan.validate_time_domain_filter(filter)?;
 
         self.options.validate_delays(delays)?;
 

@@ -10,6 +10,7 @@ use winnow::error::StrContext;
 use arrayvec::ArrayVec;
 use bitflags::bitflags;
 
+use super::btree::tree;
 use super::fractal_heap::{Attribute, DirectoryEntry, FractalHeap, fractal_heap_read};
 use super::ohdr_message::{HeaderMessage, HeaderMessageKind, collect_all_messages};
 
@@ -150,12 +151,15 @@ bitflags! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct OhdrVersion(u8);
 
+/// Assemble object metadata, then read chunked data using that object's complete
+/// filter pipeline, regardless of the order of its header messages.
 fn build_data_object_from_messages(
     name: String,
     address: u64,
     flags: DataObjectFlags,
     messages: Vec<HeaderMessage>,
-) -> DataObject {
+    input: &mut Input,
+) -> ModalResult<DataObject> {
     let mut data_object = DataObject {
         name,
         address,
@@ -174,6 +178,8 @@ fn build_data_object_from_messages(
         parsed_attributes: Vec::new(),
         child_directories: Vec::new(),
     };
+    let mut chunk_address = None;
+    let mut filters = Vec::new();
 
     for message in messages {
         match message.kind {
@@ -182,7 +188,12 @@ fn build_data_object_from_messages(
             HeaderMessageKind::DataType(dt) => data_object.dt = dt,
             HeaderMessageKind::AttributeInfo(ai) => data_object.ai = ai,
             HeaderMessageKind::DataLayout(data) => data_object.data = data,
+            HeaderMessageKind::FilterPipeline(ids) => filters = ids,
             HeaderMessageKind::GroupInfo(gi) => data_object.gi = gi,
+            HeaderMessageKind::ChunkedLayout { addr, dim } => {
+                chunk_address = Some(addr);
+                data_object.data_layout_chunk = dim;
+            }
             HeaderMessageKind::Attribute(Some(attr)) => {
                 data_object.parsed_attributes.push(attr);
             }
@@ -190,7 +201,22 @@ fn build_data_object_from_messages(
         }
     }
 
-    data_object
+    if let Some(address) = chunk_address
+        && input.state.is_address_valid(address)
+        && data_object.ds.dimensionality <= 3
+    {
+        let cp = input.checkpoint();
+        input.input.reset_to_start();
+
+        take(address as usize).parse_next(input)?;
+
+        data_object.data =
+            tree(&data_object.ds, &data_object.data_layout_chunk, &filters).parse_next(input)?;
+
+        input.reset(&cp);
+    }
+
+    Ok(data_object)
 }
 
 pub(crate) fn data_object(
@@ -249,7 +275,7 @@ pub(crate) fn data_object(
         take(4usize).parse_next(input)?;
         log::debug!("data_object: building from messages");
         let mut data_object =
-            build_data_object_from_messages(name.to_string(), address, flags, messages);
+            build_data_object_from_messages(name.to_string(), address, flags, messages, input)?;
         log::debug!(
             "data_object: built, ai.fractal_heap={:#x}, li.fractal_heap={:#x}",
             data_object.ai.fractal_heap_address,

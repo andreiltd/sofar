@@ -45,6 +45,8 @@ pub enum Error {
     InvalidFilterLength { actual: usize, expected: usize },
     #[error("Delay is invalid: {delay_seconds} seconds")]
     InvalidDelay { delay_seconds: f32 },
+    #[error("Non-finite filter tap in the channel at index {index}")]
+    NonFiniteFilterTap { index: usize },
     #[error("Delay capacity is too large: {max_samples} samples")]
     DelayCapacityTooLarge { max_samples: usize },
     #[error("Prepared filter is incompatible with renderer: {mismatch}")]
@@ -265,7 +267,8 @@ impl Renderer {
 
     /// Prepare a time-domain filter and install it.
     ///
-    /// The filter is validated first; on error the renderer is unchanged.
+    /// Both ears must contain only finite taps. The filter is validated
+    /// before installation; on error the renderer is unchanged.
     ///
     /// To update filters from another thread, use
     /// [`into_realtime`](Self::into_realtime).

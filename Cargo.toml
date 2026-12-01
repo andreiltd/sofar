@@ -46,3 +46,4 @@ required-features = ["dsp"]
 [[example]]
 name = "renderer"
 required-features = ["dsp"]
+test = true

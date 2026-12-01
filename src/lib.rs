@@ -16,9 +16,7 @@
 //! # Example
 //!
 //! ```no_run
-//!
 //! use sofar::reader::{Filter, OpenOptions};
-//! use sofar::render::{Renderer, RendererPlan};
 //!
 //! // Open sofa file, resample HRTF data if needed to 44_100
 //! let sofa = OpenOptions::new()
@@ -31,6 +29,11 @@
 //!
 //! // Get filter at position
 //! sofa.filter(0.0, 1.0, 0.0, &mut filter);
+//!
+//! // With the optional `dsp` feature, render mono input to stereo.
+//! # #[cfg(feature = "dsp")]
+//! # {
+//! use sofar::render::{Renderer, RendererPlan};
 //!
 //! let plan = RendererPlan::builder(filt_len)
 //!     .with_sample_rate(sofa.sample_rate())
@@ -48,6 +51,7 @@
 //! // read_input()
 //!
 //! render.process_block(&input, &mut left, &mut right).unwrap();
+//! # }
 //! ```
 //!
 //! Use [`Renderer::builder`](render::Renderer::builder) to enable crossfades

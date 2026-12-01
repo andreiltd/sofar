@@ -1,10 +1,10 @@
 use winnow::binary::{le_u8, le_u16, le_u32, le_u64};
-use winnow::error::{ErrMode, ParserError, StrContext};
+use winnow::error::StrContext;
 use winnow::stream::Stream;
 use winnow::token::{literal, take};
 use winnow::{ModalResult, Parser};
 
-use super::helpers::varint_size;
+use super::helpers::{invalid_data, varint_size};
 use super::parser::Input;
 
 /// Fractal Heap Header signature
@@ -122,11 +122,11 @@ pub(crate) fn fractal_heap_read(input: &mut Input) -> ModalResult<(FractalHeap, 
 
     // Validate constraints from C code
     if number_huge_objects > 0 {
-        return Err(ErrMode::assert(input, "Cannot handle huge objects"));
+        return Err(invalid_data("fractal heap huge-object count"));
     }
 
     if number_tiny_objects > 0 {
-        return Err(ErrMode::assert(input, "Cannot handle tiny objects"));
+        return Err(invalid_data("fractal heap tiny-object count"));
     }
 
     let fractal_heap = FractalHeap {
@@ -196,7 +196,7 @@ fn direct_block_read(
     let size_of_offsets = input.state.size_of_offsets();
 
     if input.state.recursive_counter() >= MAX_RECURSIVE_DEPTH {
-        return Err(ErrMode::assert(input, "Recursive problem in fractal heap"));
+        return Err(invalid_data("fractal heap nesting depth"));
     }
 
     input.state.recursive_counter_inc();
@@ -241,7 +241,7 @@ fn direct_block_read(
         let length = varint_size(length_size).parse_next(input)?;
 
         if length > 0x10000000 {
-            return Err(ErrMode::assert(input, "FHDB length too large"));
+            return Err(invalid_data("FHDB object length"));
         }
 
         match type_and_version {
@@ -310,7 +310,7 @@ fn parse_type_3_attribute(input: &mut Input, length: usize) -> ModalResult<Attri
         0x20000020000 => Some(String::new()),
         _ => {
             log::warn!("Unsupported FHDB type 3 value format: {unknown1:#x}");
-            return Err(ErrMode::assert(input, "Unsupported FHDB type 3 format"));
+            return Err(invalid_data("FHDB type 3 value format"));
         }
     };
 
@@ -358,7 +358,7 @@ fn parse_type_1_entry(input: &mut Input, _length: usize) -> ModalResult<FractalH
         }
         _ => {
             log::warn!("FHDB type 1 unsupported values {unknown2:#08x}");
-            return Err(ErrMode::assert(input, "Unsupported FHDB type 1 format"));
+            return Err(invalid_data("FHDB type 1 entry format"));
         }
     }
 
@@ -415,10 +415,7 @@ fn parse_complex_attribute(input: &mut Input) -> ModalResult<Attribute> {
         0x02000002 => None, // No value
         _ => {
             log::warn!("Unknown complex attribute format: {unknown4:#x}");
-            return Err(ErrMode::assert(
-                input,
-                "Unsupported complex attribute format",
-            ));
+            return Err(invalid_data("complex attribute value format"));
         }
     };
 
@@ -440,7 +437,7 @@ fn indirect_block_read(
     let size_of_lengths = input.state.size_of_lengths();
 
     if input.state.recursive_counter() >= MAX_RECURSIVE_DEPTH {
-        return Err(ErrMode::assert(input, "Recursive problem in fractal heap"));
+        return Err(invalid_data("fractal heap nesting depth"));
     }
 
     input.state.recursive_counter_inc();
@@ -460,7 +457,7 @@ fn indirect_block_read(
     let block_offset = varint_size(size as u8).parse_next(input)?;
 
     if block_offset != 0 {
-        return Err(ErrMode::assert(input, "FHIB block offset is not 0"));
+        return Err(invalid_data("FHIB block offset"));
     }
 
     // Calculate nrows and max_dblock_rows using log2

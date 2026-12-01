@@ -10,6 +10,16 @@ use crate::hdf::{self, DataObject, DataType, ParsedHdf};
 use super::error::{Error, Result};
 use super::types::{Array, Dimensions};
 
+/// How the flattened `Data.Delay` values map measurements to receiver delays.
+#[derive(Debug, Clone, Copy, Default)]
+enum DelayLayout {
+    /// One I × R row shared by every measurement.
+    #[default]
+    GlobalReceivers,
+    /// One row per measurement, with either a shared delay or one delay per receiver.
+    MeasurementRows { width: usize },
+}
+
 /// HRTF data loaded from a SOFA file.
 ///
 /// Contains the spatial audio impulse response data along with position
@@ -36,8 +46,9 @@ pub struct Hrtf {
     pub data_ir: Array,
     /// Sampling rates
     pub data_sampling_rate: Array,
-    /// Per-filter delays. M × R elements.
+    /// Delay samples, usually one receiver row (I × R) or one row per measurement (M × R).
     pub data_delay: Array,
+    delay_layout: DelayLayout,
 
     /// File-level attributes
     pub attributes: HashMap<String, String>,
@@ -87,8 +98,7 @@ impl Hrtf {
             .filter_map(|a| a.value.as_ref().map(|v| (a.name.clone(), v.clone())))
             .collect();
 
-        // Parse dimensions from child objects
-        let dimensions = Self::parse_dimensions(parsed)?;
+        let (dimensions, data_ir) = Self::parse_ir(parsed)?;
 
         // Parse arrays from child objects
         let listener_position = Self::parse_array(parsed, "ListenerPosition").unwrap_or_default();
@@ -97,9 +107,10 @@ impl Hrtf {
         let emitter_position = Self::parse_array(parsed, "EmitterPosition").unwrap_or_default();
         let listener_up = Self::parse_array(parsed, "ListenerUp").unwrap_or_default();
         let listener_view = Self::parse_array(parsed, "ListenerView").unwrap_or_default();
-        let data_ir = Self::parse_array(parsed, "Data.IR").unwrap_or_default();
         let data_sampling_rate = Self::parse_array(parsed, "Data.SamplingRate").unwrap_or_default();
-        let data_delay = Self::parse_array(parsed, "Data.Delay").unwrap_or_default();
+        let (data_delay, delay_layout) = Self::array_object(parsed, "Data.Delay")
+            .and_then(|obj| Self::decode_delays(&obj, dimensions))
+            .unwrap_or_default();
 
         Ok(Self {
             dimensions,
@@ -112,17 +123,13 @@ impl Hrtf {
             data_ir,
             data_sampling_rate,
             data_delay,
+            delay_layout,
             attributes,
         })
     }
 
-    /// Parse SOFA dimensions from child data objects.
-    ///
-    /// Dimensions are stored as single-character named datasets (I, C, R, E, N, M).
-    /// We first check that all required dimension objects exist, then try to
-    /// extract values. If that fails, we infer dimensions from array sizes.
-    fn parse_dimensions(parsed: &ParsedHdf<'_>) -> Result<Dimensions> {
-        let mut dims = Dimensions::default();
+    /// Check the required dimension names, then read the shape and taps from `Data.IR`.
+    fn parse_ir(parsed: &ParsedHdf<'_>) -> Result<(Dimensions, Array)> {
         let mut found = 0u8;
 
         // Check which dimensions exist
@@ -157,33 +164,64 @@ impl Hrtf {
             }
         }
 
-        // Set spec-mandated values
-        dims.i = 1;
-        dims.c = 3;
+        let ir = parsed
+            .get_child("Data.IR")
+            .ok_or(Error::MissingArray("Data.IR"))?
+            .map_err(|err| Error::Parse(format!("Data.IR: {err}")))?;
 
-        // Try to infer R, E, N, M from arrays we can parse
-        // Default values for typical binaural HRTF
-        dims.r = 2;
-        dims.e = 1;
-        dims.n = 1;
-        dims.m = 1;
+        Self::decode_ir(&ir)
+    }
 
-        // Try parsing Data.IR to get M, R, N (shape is M × R × N)
-        // Use a Result to handle parse failures gracefully
-        let ir_result = parsed.get_child("Data.IR");
-        if let Some(Ok(ir_obj)) = ir_result
-            && ir_obj.ds.dimensionality >= 3
-        {
-            dims.m = ir_obj.ds.dimension_size.first().copied().unwrap_or(1) as u32;
-            dims.r = ir_obj.ds.dimension_size.get(1).copied().unwrap_or(2) as u32;
-            dims.n = ir_obj.ds.dimension_size.get(2).copied().unwrap_or(1) as u32;
+    /// Require a nonempty M × R × N dataspace and decode exactly one coefficient per element.
+    fn decode_ir(ir: &DataObject) -> Result<(Dimensions, Array)> {
+        let shape = ir.ds.dimension_size.as_slice();
+        let invalid_shape = || Error::InvalidImpulseResponseShape(shape.to_vec());
+        let &[m, r, n] = shape else {
+            return Err(invalid_shape());
+        };
+
+        let expected = m
+            .checked_mul(r)
+            .and_then(|mr| mr.checked_mul(n))
+            .and_then(|count| usize::try_from(count).ok())
+            .filter(|&count| count != 0)
+            .ok_or_else(invalid_shape)?;
+
+        let width = ir.dt.size as usize;
+        let actual = ir
+            .data
+            .len()
+            .checked_div(width)
+            .ok_or(Error::UnsupportedDataType("Data.IR"))?;
+
+        if actual != expected {
+            return Err(Error::InvalidArraySize {
+                name: "Data.IR",
+                expected,
+                actual,
+            });
         }
 
-        // Note: We skip trying to parse SourcePosition and EmitterPosition for now
-        // as they may have unsupported data formats. The dimensions from Data.IR
-        // should be sufficient for most HRTF operations.
+        if !ir.data.len().is_multiple_of(width) {
+            return Err(Error::Parse(
+                "Data.IR contains a partial coefficient".into(),
+            ));
+        }
 
-        Ok(dims)
+        let data_ir = Self::data_object_to_array(ir)
+            .filter(|array| array.len() == expected)
+            .ok_or(Error::UnsupportedDataType("Data.IR"))?;
+
+        let dimensions = Dimensions {
+            i: 1,
+            c: 3,
+            e: 1,
+            m: m as u32,
+            r: r as u32,
+            n: n as u32,
+        };
+
+        Ok((dimensions, data_ir))
     }
 
     /// Extract dimension value from a data object.
@@ -229,15 +267,38 @@ impl Hrtf {
 
     /// Parse an array from a named child object.
     fn parse_array(parsed: &ParsedHdf<'_>, name: &str) -> Option<Array> {
-        let child_result = parsed.get_child(name)?;
-        let child = match child_result {
-            Ok(c) => c,
-            Err(_e) => {
-                log::debug!("Failed to parse array '{}': {:?}", name, _e);
-                return None;
+        Self::data_object_to_array(&Self::array_object(parsed, name)?)
+    }
+
+    /// Read an optional dataset, retaining its dataspace until decoding is complete.
+    fn array_object(parsed: &ParsedHdf<'_>, name: &str) -> Option<DataObject> {
+        parsed
+            .get_child(name)?
+            .inspect_err(|err| log::debug!("Failed to parse array '{name}': {err:?}"))
+            .ok()
+    }
+
+    /// Use the dataspace to distinguish I × R from M × 1 even when M equals R.
+    /// Fall back to the element count for flattened delay arrays.
+    fn decode_delays(obj: &DataObject, dims: Dimensions) -> Option<(Array, DelayLayout)> {
+        let delays = Self::data_object_to_array(obj)?;
+        let m = u64::from(dims.m);
+        let r = u64::from(dims.r);
+        let len = delays.len() as u64;
+
+        let layout = match obj.ds.dimension_size.as_slice() {
+            [1, width, ..] if *width == r && len == r => DelayLayout::GlobalReceivers,
+            [rows, width] if *rows == m && (*width == 1 || *width == r) => {
+                DelayLayout::MeasurementRows {
+                    width: *width as usize,
+                }
             }
+            _ if len == m => DelayLayout::MeasurementRows { width: 1 },
+            _ if len >= m * r => DelayLayout::MeasurementRows { width: r as usize },
+            _ => DelayLayout::GlobalReceivers,
         };
-        Self::data_object_to_array(&child)
+
+        Some((delays, layout))
     }
 
     /// Convert a DataObject to an Array of f32 values.
@@ -266,35 +327,19 @@ impl Hrtf {
         match class {
             // Float type
             1 => {
-                let precision = dt
-                    .data_fmt
-                    .as_ref()
-                    .map(|f| match f {
-                        hdf::DataFormat::Float { bit_precision, .. } => *bit_precision,
-                        _ => 64,
-                    })
-                    .unwrap_or(64);
+                let Some(hdf::DataFormat::Float { bit_precision, .. }) = dt.data_fmt else {
+                    return None;
+                };
 
-                if precision == 64 {
-                    // f64 (double) - convert to f32
-                    let count = data.len() / 8;
-                    let mut values = Vec::with_capacity(count);
-                    for i in 0..count {
-                        let bytes: [u8; 8] = data[i * 8..(i + 1) * 8].try_into().ok()?;
-                        values.push(f64::from_le_bytes(bytes) as f32);
-                    }
-                    Some(values)
-                } else if precision == 32 {
-                    // f32 - direct copy
-                    let count = data.len() / 4;
-                    let mut values = Vec::with_capacity(count);
-                    for i in 0..count {
-                        let bytes: [u8; 4] = data[i * 4..(i + 1) * 4].try_into().ok()?;
-                        values.push(f32::from_le_bytes(bytes));
-                    }
-                    Some(values)
-                } else {
-                    None
+                // HDF5 uses bits 6 and 0 for float byte order; VAX is neither LE nor BE.
+                let byte_order = dt.class_bit_field & 0x41;
+
+                match (bit_precision, byte_order) {
+                    (32, 0) => Some(decode_floats(data, f32::from_le_bytes)),
+                    (32, 1) => Some(decode_floats(data, f32::from_be_bytes)),
+                    (64, 0) => Some(decode_floats(data, |b| f64::from_le_bytes(b) as f32)),
+                    (64, 1) => Some(decode_floats(data, |b| f64::from_be_bytes(b) as f32)),
+                    _ => None,
                 }
             }
             // Integer type
@@ -357,6 +402,29 @@ impl Hrtf {
             .unwrap_or(48000.0)
     }
 
+    /// Return the left and right delay in samples for a measurement.
+    pub(super) fn delays_at(&self, measurement: usize) -> (f32, f32) {
+        let values = &self.data_delay.values;
+        let row = match self.delay_layout {
+            DelayLayout::GlobalReceivers => values.get(..self.r() as usize),
+            DelayLayout::MeasurementRows { width } => values.chunks_exact(width).nth(measurement),
+        };
+
+        match row {
+            Some(&[left, right, ..]) => (left, right),
+            Some(&[delay]) => (delay, delay),
+            _ => (0.0, 0.0),
+        }
+    }
+
+    /// Return a position-independent delay pair, if there are no measurement delays to blend.
+    pub(super) fn global_delays(&self) -> Option<(f32, f32)> {
+        match self.delay_layout {
+            DelayLayout::GlobalReceivers => Some(self.delays_at(0)),
+            DelayLayout::MeasurementRows { .. } => None,
+        }
+    }
+
     /// Get the filter length in samples.
     pub fn filter_len(&self) -> usize {
         self.dimensions.n as usize
@@ -400,6 +468,12 @@ impl Hrtf {
     }
 }
 
+/// Decode fixed-width floating-point elements with the dataset's byte order.
+fn decode_floats<const N: usize>(data: &[u8], decode: impl Fn([u8; N]) -> f32) -> Vec<f32> {
+    let (elements, _) = data.as_chunks::<N>();
+    elements.iter().copied().map(decode).collect()
+}
+
 /// Convert an array's values from spherical to cartesian if its "Type"
 /// attribute indicates spherical coordinates. Updates the attribute to
 /// "cartesian" after conversion.
@@ -427,6 +501,80 @@ fn convert_array_to_cartesian_if_spherical(array: &mut super::types::Array) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Parse the bundled 8 × 2 × 16 impulse set before SOFA-level validation.
+    fn parsed_impulse_fixture() -> ParsedHdf<'static> {
+        hdf::parse_with_children(include_bytes!("../../tests/data/sofasonix_netcdf4.sofa")).unwrap()
+    }
+
+    /// Missing coefficients cannot be replaced with a nominal one-tap filter.
+    #[test]
+    fn missing_data_ir_is_rejected() {
+        let mut file = parsed_impulse_fixture();
+        file.root
+            .child_directories
+            .retain(|dir| dir.name != "Data.IR");
+
+        assert!(matches!(
+            Hrtf::from_parsed_hdf(&file),
+            Err(Error::MissingArray("Data.IR"))
+        ));
+    }
+
+    /// A correctly shaped dataset with nonnumeric elements is not a silent FIR.
+    #[test]
+    fn unsupported_data_ir_type_is_rejected() {
+        let mut ir = parsed_impulse_fixture()
+            .get_child("Data.IR")
+            .unwrap()
+            .unwrap();
+        ir.dt = DataType {
+            class_and_version: 0x13, // HDF5 fixed-length string
+            size: 8,
+            ..Default::default()
+        };
+        ir.data.fill(b'A');
+
+        assert!(matches!(
+            Hrtf::decode_ir(&ir),
+            Err(Error::UnsupportedDataType("Data.IR"))
+        ));
+    }
+
+    /// All taps declared by the dataspace must be present in the payload.
+    #[test]
+    fn incomplete_data_ir_is_rejected() {
+        let mut ir = parsed_impulse_fixture()
+            .get_child("Data.IR")
+            .unwrap()
+            .unwrap();
+        ir.data.truncate(ir.data.len() - 8);
+
+        assert!(matches!(
+            Hrtf::decode_ir(&ir),
+            Err(Error::InvalidArraySize {
+                name: "Data.IR",
+                expected: 256,
+                actual: 255
+            })
+        ));
+    }
+
+    /// An M × 1 column with the same two values as an I × R row is two mono delays.
+    #[test]
+    fn measurement_delay_column_shares_each_value_between_ears() {
+        let bytes = include_bytes!("../../tests/data/netcdf4_global_delay.sofa");
+        let file = hdf::parse_with_children(bytes).unwrap();
+        let mut hrtf = Hrtf::from_parsed_hdf(&file).unwrap();
+
+        let mut column = file.get_child("Data.Delay").unwrap().unwrap();
+        column.ds.dimension_size.swap(0, 1);
+        (hrtf.data_delay, hrtf.delay_layout) =
+            Hrtf::decode_delays(&column, hrtf.dimensions).unwrap();
+
+        assert_eq!(hrtf.delays_at(0), (3.0, 3.0));
+        assert_eq!(hrtf.delays_at(1), (7.0, 7.0));
+    }
 
     #[test]
     fn test_dimensions_validity() {

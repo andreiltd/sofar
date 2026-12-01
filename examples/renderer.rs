@@ -1,15 +1,18 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, StreamConfig};
+use cpal::{
+    BufferSize, OutputStreamTimestamp, SampleFormat, StreamConfig, StreamInstant,
+    SupportedStreamConfigRange,
+};
 
 use anyhow::{Context, Error, bail};
 use hound::WavReader;
 
 use sofar::reader::{Filter, OpenOptions, Sofar};
-use sofar::render::{Error as RenderError, FilterTransition, Renderer, RendererPlan};
+use sofar::render::{
+    Error as RenderError, FilterTransition, RealtimeRenderer, Renderer, RendererPlan,
+};
 
-use ringbuf::{HeapRb, traits::*};
-
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::mpsc::sync_channel;
 use std::{env, io::Read};
 use std::{thread, time};
 
@@ -37,24 +40,99 @@ fn main() -> Result<(), Error> {
 
     println!("Wave file spec: {spec:?}");
 
+    let device = cpal::default_host()
+        .default_output_device()
+        .context("No default output device")?;
+    let configs = device
+        .supported_output_configs()
+        .context("Could not query output device configurations")?;
+    let stream_config = playback_config(configs, spec.sample_rate).with_context(|| {
+        format!(
+            "Output device does not support stereo f32 playback at the WAV rate of {} Hz",
+            spec.sample_rate
+        )
+    })?;
+    println!("Output config (f32): {stream_config:?}");
+
     let sofa = OpenOptions::new()
-        .sample_rate(spec.sample_rate as f32)
+        .sample_rate(stream_config.sample_rate as f32)
         .open(sofa)
         .context("Open sofa file failed")?;
 
-    let host = cpal::default_host();
-    let device = host.default_output_device().unwrap();
+    run(&device, &stream_config, sofa, reader)
+}
 
-    let config = device.default_output_config().unwrap();
-    println!("Default output config: {config:?}");
+/// Select stereo f32 output at the WAV's rate; the callback does not resample audio.
+fn playback_config(
+    configs: impl IntoIterator<Item = SupportedStreamConfigRange>,
+    wav_rate: u32,
+) -> Option<StreamConfig> {
+    let output = configs
+        .into_iter()
+        .filter(|range| range.channels() == 2 && range.sample_format() == SampleFormat::F32)
+        .find_map(|range| range.try_with_sample_rate(wav_rate))?;
 
-    let mut stream_config = StreamConfig::from(config);
-    stream_config.channels = 2;
-    stream_config.buffer_size = BufferSize::Fixed(BLOCK_LEN as u32);
+    Some(StreamConfig {
+        buffer_size: BufferSize::Fixed(BLOCK_LEN as u32),
+        ..output.config()
+    })
+}
 
-    match config.sample_format() {
-        cpal::SampleFormat::F32 => run(&device, &stream_config, sofa, reader),
-        fmt => bail!("Unsupported sample format {:?}", fmt),
+/// Render whole DSP blocks and retain unread stereo frames between device callbacks.
+///
+/// After the last WAV sample, feed silence through the FIR and delay lines. Fill any
+/// unused device frames with silence, and report completion only once the stream
+/// clock reaches the end of the last submitted audio.
+fn playback_callback(
+    mut samples: impl ExactSizeIterator<Item = hound::Result<f32>>,
+    mut renderer: RealtimeRenderer,
+    max_delay: f32,
+) -> impl FnMut(&mut [f32], OutputStreamTimestamp) -> Result<bool, Error> {
+    let sample_rate = renderer.plan().sample_rate();
+    let mut remaining = samples.len();
+
+    if remaining != 0 {
+        remaining += renderer.plan().filter_len() - 1 + (max_delay * sample_rate).ceil() as usize;
+    }
+
+    let mut input = [0.0; BLOCK_LEN];
+    let mut left = [0.0; BLOCK_LEN];
+    let mut right = [0.0; BLOCK_LEN];
+    let mut next = BLOCK_LEN;
+    let mut playback_end = StreamInstant::ZERO;
+
+    move |data, ts| {
+        if remaining == 0 {
+            data.fill(0.0);
+            return Ok(ts.callback >= playback_end);
+        }
+
+        let count = remaining.min(data.len() / 2);
+        let (audio, silence) = data.split_at_mut(count * 2);
+        silence.fill(0.0);
+
+        for frame in audio.as_chunks_mut::<2>().0 {
+            if next == BLOCK_LEN {
+                for sample in &mut input {
+                    *sample = samples.next().transpose()?.unwrap_or(0.0);
+                }
+
+                renderer.process_block(&input, &mut left, &mut right)?;
+                next = 0;
+            }
+
+            *frame = [left[next], right[next]];
+            next += 1;
+        }
+
+        remaining -= count;
+
+        if remaining == 0 {
+            let duration = time::Duration::from_secs_f64(count as f64 / f64::from(sample_rate));
+            playback_end = ts.playback + duration;
+        }
+
+        Ok(false)
     }
 }
 
@@ -62,80 +140,66 @@ pub fn run<R>(
     device: &cpal::Device,
     config: &StreamConfig,
     sofa: Sofar,
-    mut reader: WavReader<R>,
+    reader: WavReader<R>,
 ) -> Result<(), Error>
 where
     R: Read + Send + 'static,
 {
     let sample_rate = config.sample_rate as f32;
     let filt_len = sofa.filter_len();
-
-    let mut input_buf = vec![0.0f32; BLOCK_LEN];
-    let mut left = vec![0.0; BLOCK_LEN];
-    let mut right = vec![0.0; BLOCK_LEN];
+    let max_delay = sofa.max_delay();
 
     let plan = RendererPlan::builder(filt_len)
         .with_sample_rate(sample_rate)
         .with_partition_len(64)
         .build()?;
 
-    // The renderer outputs silence until the worker publishes the first filter.
-    let (mut publisher, mut render) = Renderer::builder(&plan)
+    let (mut publisher, render) = Renderer::builder(&plan)
         .with_filter_transition(FilterTransition::crossfade(32))
-        .with_max_delay(sofa.max_delay())
+        .with_max_delay(max_delay)
         .build()?
         .into_realtime();
 
-    let eos = Arc::new((Mutex::new(false), Condvar::new()));
-    let eos_clone = Arc::clone(&eos);
+    // A short WAV can finish before the rotation worker's first update.
+    let mut filter = Filter::new(filt_len);
+    sofa.filter(1.0, 0.0, 0.0, &mut filter);
+    publisher.publish_filter(&filter)?;
 
-    let ringbuf = HeapRb::new(BLOCK_LEN * 4);
-    let (mut producer, mut consumer) = ringbuf.split();
-
-    for _ in 0..BLOCK_LEN {
-        let _ = producer.try_push(0.0);
-    }
+    let mut playback = playback_callback(reader.into_samples(), render, max_delay);
+    let (finished, completion) = sync_channel(1);
+    let stream_failed = finished.clone();
+    let mut notified = false;
 
     let stream = device.build_output_stream(
         *config,
-        move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-            let data_samples = data.len();
-
-            while data_samples >= consumer.occupied_len() {
-                let mut got = 0;
-
-                for s in reader.samples::<f32>().take(BLOCK_LEN).flatten() {
-                    input_buf[got] = s;
-                    got += 1;
-                }
-
-                if got < BLOCK_LEN {
-                    let (lock, cvar) = &*eos_clone;
-
-                    if let Ok(mut eos) = lock.lock() {
-                        *eos = true;
-                        cvar.notify_one();
-                    }
-
-                    return;
-                }
-
-                render
-                    .process_block(&input_buf, &mut left, &mut right)
-                    .expect("renderer buffers are partition-aligned");
-
-                for (l, r) in Iterator::zip(left.iter(), right.iter()) {
-                    let _ = producer.try_push(*l);
-                    let _ = producer.try_push(*r);
-                }
+        move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+            if notified {
+                data.fill(0.0);
+                return;
             }
 
-            for dst in data.as_chunks_mut::<2>().0 {
-                dst[0] = consumer.try_pop().unwrap_or(0.0);
-                dst[1] = consumer.try_pop().unwrap_or(0.0);
+            let result = match playback(data, info.timestamp()) {
+                Ok(false) => return,
+                Ok(true) => Ok(()),
+                Err(err) => {
+                    data.fill(0.0);
+                    Err(err)
+                }
+            };
+
+            notified = true;
+            let _ = finished.try_send(result);
+        },
+        move |err| match err.kind() {
+            cpal::ErrorKind::DeviceChanged
+            | cpal::ErrorKind::RealtimeDenied
+            | cpal::ErrorKind::Xrun => {
+                eprintln!("Audio stream: {err}");
+            }
+            _ => {
+                let _ = stream_failed.try_send(Err(err.into()));
             }
         },
-        |err| eprintln!("An error occurred on stream: {err}"),
         None,
     )?;
 
@@ -148,8 +212,6 @@ where
 
         let cos_r = f32::cos(ROTATION);
         let sin_r = f32::sin(ROTATION);
-
-        let mut filter = Filter::new(filt_len);
 
         loop {
             let new_x = x * cos_r + y * sin_r;
@@ -172,19 +234,11 @@ where
         }
     });
 
-    let (lock, cvar) = &*eos;
-    let mut eos = lock.lock().unwrap();
-
-    while !(*eos) {
-        eos = cvar.wait(eos).unwrap();
-    }
-
-    // Release the lock first: the stream's callback takes it until it stops.
-    drop(eos);
+    let result = completion.recv()?;
 
     // Dropping the stream drops the renderer, which stops the worker.
     drop(stream);
     worker.join().expect("filter worker panicked");
 
-    Ok(())
+    result
 }

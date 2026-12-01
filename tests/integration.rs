@@ -1,9 +1,8 @@
 //! Integration tests matching the libmysofa C test suite.
 
-use sofar::{
-    reader::{Filter, OpenOptions, Sofar},
-    render::{Renderer, RendererPlan},
-};
+use sofar::reader::{Filter, OpenOptions, Sofar};
+#[cfg(feature = "dsp")]
+use sofar::render::{Renderer, RendererPlan};
 
 const TESTS_DIR: &str = "libmysofa-sys/libmysofa/tests";
 const SHARE_DIR: &str = "libmysofa-sys/libmysofa/share";
@@ -23,6 +22,15 @@ fn open_pulse() {
     let sofa = Sofar::open(test_path("Pulse.sofa")).expect("Failed to open Pulse.sofa");
     assert!(sofa.filter_len() > 0);
     assert!(sofa.num_measurements() > 0);
+}
+
+/// This file stores M × R × E × N responses; E is not the filter length.
+#[test]
+fn four_dimensional_data_ir_is_rejected() {
+    setup();
+    let result = Sofar::open(test_path("D1_48K_24bit_0.3s_FIR_SOFA.sofa"));
+
+    assert!(matches!(result, Err(sofar::reader::Error::Parse(_))));
 }
 
 #[test]
@@ -234,6 +242,48 @@ fn interpolation_vs_nointerp() {
     if diff < 1e-10 {
         eprintln!("Note: interp and nointerp matched at (0.7, 0.7, 0.0)");
     }
+}
+
+/// Moving farther along a measured direction must preserve both ears' measured taps.
+#[test]
+fn interpolation_clamps_radius_above_the_measurements() {
+    let sofa = OpenOptions::new()
+        .sample_rate(44100.0)
+        .normalized(false)
+        .open(format!("{SHARE_DIR}/default.sofa"))
+        .unwrap();
+
+    let mut measured = Filter::new(sofa.filter_len());
+    sofa.filter_nointerp(1.4, 0.0, 0.0, &mut measured);
+
+    let mut distant = Filter::new(sofa.filter_len());
+    sofa.filter(5.6, 0.0, 0.0, &mut distant);
+
+    assert!(distant.left == measured.left, "left IR changed with radius");
+    assert!(
+        distant.right == measured.right,
+        "right IR changed with radius"
+    );
+}
+
+/// A query inside the 2 m ring must keep the angular blend between measurements.
+#[test]
+fn interpolation_clamps_radius_below_the_measurements() {
+    let sofa = OpenOptions::new()
+        .normalized(false)
+        .open_data(include_bytes!("data/netcdf4_multilevel_chunks.sofa"))
+        .unwrap();
+
+    // Both positions point between the 33.75 and 37.5 degree measurements.
+    let mut boundary = Filter::new(sofa.filter_len());
+    sofa.filter(1.6, 1.2, 0.0, &mut boundary);
+
+    let mut near = Filter::new(sofa.filter_len());
+    sofa.filter(0.4, 0.3, 0.0, &mut near);
+
+    assert!(10.0 / 128.0 < boundary.left[0] && boundary.left[0] < 11.0 / 128.0);
+    assert!((near.left[0] - boundary.left[0]).abs() < 1e-6);
+    assert!((near.right[1] - boundary.right[1]).abs() < 1e-6);
 }
 
 #[test]
@@ -451,13 +501,14 @@ fn open_tester2() {
     assert!(sofa.filter_len() > 0);
 }
 
+/// Malformed fixtures may return an error, but neither reader entry point may panic.
 #[test]
 fn regression_files_no_panic() {
     setup();
 
     let regression_files: Vec<_> = std::fs::read_dir(TESTS_DIR)
         .expect("Failed to read tests dir")
-        .filter_map(|e| e.ok())
+        .map(|entry| entry.expect("Failed to read tests directory entry"))
         .filter(|e| {
             e.file_name()
                 .to_str()
@@ -470,26 +521,17 @@ fn regression_files_no_panic() {
         "Should find fail-issue-*.sofa files"
     );
 
-    for entry in &regression_files {
+    for entry in regression_files {
         let path = entry.path();
-        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        eprintln!("Checking {}", path.display());
 
-        let path_clone = path.clone();
-        let result = std::panic::catch_unwind(move || {
-            if let Ok(sofa) = Sofar::open(&path_clone) {
-                let mut filter = Filter::new(sofa.filter_len());
-                sofa.filter(1.0, 0.0, 0.0, &mut filter);
-            }
-
-            if let Ok(data) = std::fs::read(&path_clone) {
-                let _ = Sofar::open_data(&data);
-            }
-        });
-
-        match result {
-            Ok(()) => eprintln!("  {name}: OK"),
-            Err(_) => eprintln!("  {name}: panicked (parser bug)"),
+        if let Ok(sofa) = Sofar::open(&path) {
+            let mut filter = Filter::new(sofa.filter_len());
+            sofa.filter(1.0, 0.0, 0.0, &mut filter);
         }
+
+        let data = std::fs::read(path).expect("Failed to read regression fixture");
+        let _ = Sofar::open_data(&data);
     }
 }
 
@@ -551,8 +593,6 @@ fn sofa_attributes() {
 #[cfg(feature = "dsp")]
 #[test]
 fn renderer_with_sofa() {
-    use sofar::render::Renderer;
-
     setup();
     let sofa = OpenOptions::new()
         .sample_rate(44100.0)
@@ -649,10 +689,17 @@ fn verify_spatial_rendering() {
         "Filters at different positions should differ, got diff={diff}"
     );
 
+    #[cfg(feature = "dsp")]
+    verify_rendered_positions(&sofa, &mut filter);
+}
+
+/// Render an impulse through the same spatial filters checked by the reader test.
+#[cfg(feature = "dsp")]
+fn verify_rendered_positions(sofa: &Sofar, filter: &mut Filter) {
     let partition_len = 64;
     let block_len = partition_len * 4;
 
-    let plan = RendererPlan::builder(filt_len)
+    let plan = RendererPlan::builder(sofa.filter_len())
         .with_sample_rate(44100.0)
         .with_partition_len(partition_len)
         .build()
@@ -667,8 +714,8 @@ fn verify_spatial_rendering() {
     let mut right_out = vec![0.0f32; block_len];
 
     // Render from front
-    sofa.filter(1.0, 0.0, 0.0, &mut filter);
-    render.set_filter(&filter).unwrap();
+    sofa.filter(1.0, 0.0, 0.0, filter);
+    render.set_filter(filter).unwrap();
     render.reset();
     render
         .process_block(&input, &mut left_out, &mut right_out)
@@ -678,16 +725,16 @@ fn verify_spatial_rendering() {
     let front_r: f32 = right_out.iter().map(|s| s * s).sum();
 
     // Render from left
-    sofa.filter(0.0, 1.0, 0.0, &mut filter);
-    render.set_filter(&filter).unwrap();
+    sofa.filter(0.0, 1.0, 0.0, filter);
+    render.set_filter(filter).unwrap();
     render.reset();
     render
         .process_block(&input, &mut left_out, &mut right_out)
         .unwrap();
 
     // Render from right
-    sofa.filter(0.0, -1.0, 0.0, &mut filter);
-    render.set_filter(&filter).unwrap();
+    sofa.filter(0.0, -1.0, 0.0, filter);
+    render.set_filter(filter).unwrap();
     render.reset();
     render
         .process_block(&input, &mut left_out, &mut right_out)

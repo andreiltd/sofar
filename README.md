@@ -61,7 +61,8 @@ ignored unless enabled with
 sources, create one renderer per source from the same plan and mix them with
 `process_block_add`.
 
-You can run `cpal` renderer example like this:
+The `cpal` renderer example plays a mono 32-bit float WAV. The default output
+device must support stereo float playback at the WAV's sample rate.
 
 ``` shell
 cargo run --example renderer -- <FILENAME-MONO.wav> libmysofa-sys/libmysofa/share/default.sofa
