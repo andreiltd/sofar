@@ -153,12 +153,13 @@ impl FilterTransform {
         }
     }
 
-    /// Transform a time-domain filter, validating both FIR lengths and delays.
+    /// Transform a time-domain filter after validating both ears.
     ///
-    /// Delays must be finite, nonnegative, and representable in samples. Their
-    /// maximum supported value is a renderer option, not a preparation limit.
+    /// Each ear must have the plan's tap count. NaN or infinite coefficients
+    /// return [`Error::NonFiniteFilterTap`]. Delays must be finite, nonnegative,
+    /// and representable in samples. Their maximum is a renderer option.
     pub fn prepare(&mut self, filter: &Filter) -> Result<PreparedFilter, Error> {
-        let delays = self.plan.filter_delays(filter)?;
+        let delays = self.plan.validate_time_domain_filter(filter)?;
 
         // Allocate stereo spectra only after both channels and delays are valid.
         let mut prepared = self.plan.allocate_filter();
@@ -184,9 +185,11 @@ impl fmt::Debug for FilterTransform {
 }
 
 impl RendererPlan {
-    /// Check both FIR lengths, then convert both delays to whole samples.
-    pub(super) fn filter_delays(&self, filter: &Filter) -> Result<[usize; 2], Error> {
-        for taps in [&filter.left, &filter.right] {
+    /// Validate both tap buffers and return their delays in whole samples.
+    pub(super) fn validate_time_domain_filter(&self, filter: &Filter) -> Result<[usize; 2], Error> {
+        let channels = [&filter.left, &filter.right];
+
+        for taps in channels {
             if taps.len() != self.filter_len() {
                 return Err(Error::InvalidFilterLength {
                     actual: taps.len(),
@@ -195,10 +198,18 @@ impl RendererPlan {
             }
         }
 
-        Ok([
+        let delays = [
             delay_samples(filter.ldelay, self.sample_rate())?,
             delay_samples(filter.rdelay, self.sample_rate())?,
-        ])
+        ];
+
+        for taps in channels {
+            if let Some(index) = taps.iter().position(|tap| !tap.is_finite()) {
+                return Err(Error::NonFiniteFilterTap { index });
+            }
+        }
+
+        Ok(delays)
     }
 
     /// Allocate silent, unshared filter storage for this plan's layout.
@@ -216,7 +227,7 @@ impl RendererPlan {
 
     /// Overwrite unshared filter storage with the spectra of `filter`.
     ///
-    /// `delays` must come from [`filter_delays`](Self::filter_delays) for the
+    /// `delays` must come from [`Self::validate_time_domain_filter`] for the
     /// same filter, and `output` must have this plan's layout. `input` and
     /// `scratch` are forward-FFT workspaces sized for this plan.
     ///

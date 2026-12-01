@@ -261,6 +261,8 @@ impl Sofar {
     ///
     /// Uses inverse distance weighting to combine the nearest measurement with
     /// up to 6 directional neighbors for smooth spatial transitions.
+    /// Nonzero positions outside the measured radius range are clamped to its
+    /// nearest boundary before interpolation, preserving their direction.
     ///
     /// # Arguments
     ///
@@ -281,9 +283,9 @@ impl Sofar {
     /// sofa.filter(1.0, 0.0, 0.0, &mut filter);
     /// ```
     pub fn filter(&self, x: f32, y: f32, z: f32, filter: &mut Filter) {
-        let position = [x, y, z];
+        let mut position = [x, y, z];
 
-        if let Some(nearest_idx) = self.lookup.find(&position)
+        if let Some(nearest_idx) = self.lookup.find_mut(&mut position)
             && let Some(interp) =
                 interpolate(&self.hrtf, &self.neighborhood, nearest_idx, &position)
         {

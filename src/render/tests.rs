@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{assert_matches, sync::Arc};
 
 use assert_approx_eq::assert_approx_eq;
 
@@ -259,6 +259,25 @@ fn rejected_time_domain_updates_preserve_the_active_filter() {
     assert_close(&right, &[0.5; 8]);
 }
 
+/// An infinite tap in a later partition must not replace the active stereo filter.
+#[test]
+fn set_filter_rejects_non_finite_tap_in_a_later_partition() {
+    let mut renderer = Renderer::new(&plan(5, 4));
+    renderer.set_filter(&tap(5, 0.5, [0, 0])).unwrap();
+
+    let mut filter = tap(5, 1.0, [0, 0]);
+    filter.left[4] = f32::INFINITY;
+
+    assert_matches!(
+        renderer.set_filter(&filter),
+        Err(Error::NonFiniteFilterTap { index: 4 })
+    );
+
+    let [left, right] = render(&mut renderer, [1.0; 8]);
+    assert_close(&left, &[0.5; 8]);
+    assert_close(&right, &[0.5; 8]);
+}
+
 #[test]
 fn set_filter_never_overwrites_filters_owned_elsewhere() {
     let plan = plan(1, 4);
@@ -499,6 +518,19 @@ fn transform_rejects_invalid_delays() {
             Err(Error::InvalidDelay { .. })
         ));
     }
+}
+
+/// Negative infinity cannot enter a cached prepared filter.
+#[test]
+fn transform_rejects_non_finite_tap() {
+    let mut transform = plan(2, 4).filter_transform();
+    let mut filter = Filter::new(2);
+    filter.right[1] = f32::NEG_INFINITY;
+
+    assert_matches!(
+        transform.prepare(&filter),
+        Err(Error::NonFiniteFilterTap { index: 1 })
+    );
 }
 
 #[test]

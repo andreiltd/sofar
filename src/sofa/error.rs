@@ -19,6 +19,9 @@ pub enum Error {
     },
     #[error("Missing required array: {0}")]
     MissingArray(&'static str),
+    /// The impulse response is not a representable, nonempty M × R × N array.
+    #[error("Unsupported Data.IR shape {0:?}: expected a nonempty M × R × N array")]
+    InvalidImpulseResponseShape(Vec<u64>),
     #[error("Invalid array size for {name}: expected {expected}, got {actual}")]
     InvalidArraySize {
         name: &'static str,
@@ -30,8 +33,8 @@ pub enum Error {
         name: &'static str,
         expected: &'static str,
     },
-    #[error("Unsupported data type")]
-    UnsupportedDataType,
+    #[error("Unsupported data type for {0}")]
+    UnsupportedDataType(&'static str),
 }
 
 impl From<winnow::error::ContextError> for Error {

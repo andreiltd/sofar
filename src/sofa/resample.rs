@@ -79,34 +79,25 @@ pub fn resample(hrtf: &mut Hrtf, target_rate: f32) -> Result<(), String> {
             // Reset resampler state
             resampler.reset();
 
-            // The FFT resampler has internal latency (output_delay frames).
-            // A single process() call buffers the input without producing output.
-            // We must flush with zero-padded chunks and skip the delay.
-            let mut all_output: Vec<f32> = Vec::with_capacity(output_delay + new_n);
             let total_needed = output_delay + new_n;
+            let mut all_output = Vec::with_capacity(total_needed);
 
-            // Feed actual data
             let output = resampler
                 .process(&input_adapter, None)
                 .map_err(|e| format!("Resampling failed: {}", e))?;
             collect_frames(&output, &mut all_output);
 
-            // Flush with zeros until we have enough output
+            // A fixed-input FFT consumes each chunk even when it emits no frames.
+            // Keep feeding silence until the startup delay and the full IR are available.
             while all_output.len() < total_needed {
                 let output = resampler
                     .process(&flush_adapter, None)
                     .map_err(|e| format!("Resampling flush failed: {}", e))?;
-                if output.frames() == 0 {
-                    break;
-                }
                 collect_frames(&output, &mut all_output);
             }
 
-            // Skip the delay and copy resampled data
-            let start = output_delay.min(all_output.len());
-            let copy_len = new_n.min(all_output.len().saturating_sub(start));
-            new_ir[dst_offset..dst_offset + copy_len]
-                .copy_from_slice(&all_output[start..start + copy_len]);
+            new_ir[dst_offset..dst_offset + new_n]
+                .copy_from_slice(&all_output[output_delay..total_needed]);
         }
     }
 

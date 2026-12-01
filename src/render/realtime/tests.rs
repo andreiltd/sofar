@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use super::*;
 use crate::filter::Filter;
 use crate::render::{FadeCurve, FilterTransition, PreparedFilterMismatch};
@@ -174,6 +176,28 @@ fn publish_filter_prepares_validates_and_applies_updates() {
     assert_eq!(render(&mut renderer), [0.0; 4]);
 }
 
+/// Rejecting a NaN tap leaves the pending update and subsequent crossfades intact.
+#[test]
+fn publishing_non_finite_tap_preserves_pending_crossfade() {
+    let (_, mut publisher, mut renderer) = RealtimeTest::default().crossfade(3).build();
+    publisher.publish_filter(&gain_filter(1.0)).unwrap();
+    assert_eq!(render(&mut renderer), [1.0; 4]);
+
+    publisher.publish_filter(&gain_filter(0.5)).unwrap();
+
+    let mut invalid = gain_filter(1.0);
+    invalid.right[0] = f32::NAN;
+
+    assert_matches!(
+        publisher.publish_filter(&invalid),
+        Err(Error::NonFiniteFilterTap { index: 0 })
+    );
+    assert_eq!(render(&mut renderer), [1.0, 0.75, 0.5, 0.5]);
+
+    publisher.publish_filter(&gain_filter(0.25)).unwrap();
+    assert_eq!(render(&mut renderer), [0.5, 0.375, 0.25, 0.25]);
+}
+
 #[test]
 fn publisher_reports_disconnection_before_preparing() {
     let (_, mut publisher, renderer) = RealtimeTest::default().build();
@@ -185,10 +209,10 @@ fn publisher_reports_disconnection_before_preparing() {
     assert!(!publisher.is_connected());
 
     // The invalid length would fail preparation, but disconnection is checked first.
-    assert!(matches!(
+    assert_matches!(
         publisher.publish_filter(&Filter::new(2)),
         Err(Error::RendererDisconnected)
-    ));
+    );
 }
 
 #[test]

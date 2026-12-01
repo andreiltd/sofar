@@ -1,7 +1,16 @@
 use winnow::ModalResult;
 use winnow::Parser;
+use winnow::error::{ContextError, ErrMode, StrContext};
 use winnow::stream::{AsBytes, Stream, StreamIsPartial, ToUsize};
 use winnow::token::take;
+
+/// Reject an invalid file field without treating its value as a parser invariant.
+pub(super) fn invalid_data(field: &'static str) -> ErrMode<ContextError> {
+    let mut error = ContextError::new();
+    error.push(StrContext::Label(field));
+
+    ErrMode::Cut(error)
+}
 
 /// Parse a variable-sized little-endian integer (1-8 bytes).
 #[inline]
@@ -10,12 +19,10 @@ where
     S: StreamIsPartial + Stream,
     S::Slice: AsBytes,
 {
-    use winnow::error::ErrMode;
-
     move |input| {
         let size = size.to_usize();
         if size > 8 {
-            return Err(ErrMode::Cut(winnow::error::ContextError::new()));
+            return Err(ErrMode::Cut(ContextError::new()));
         }
 
         let mut size_of_chunk = [0u8; 8];

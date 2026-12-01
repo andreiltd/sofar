@@ -52,7 +52,6 @@ pub fn interpolate(
     }
 
     let ir_values = &hrtf.data_ir.values;
-    let delay_values = &hrtf.data_delay.values;
     let source_pos = &hrtf.source_position.values;
 
     // Get the nearest position
@@ -116,8 +115,8 @@ pub fn interpolate(
     // Initialize result
     let mut left = vec![0.0f32; n];
     let mut right = vec![0.0f32; n];
-    let mut delay_left = 0.0f32;
-    let mut delay_right = 0.0f32;
+    let global_delays = hrtf.global_delays();
+    let (mut delay_left, mut delay_right) = global_delays.unwrap_or_default();
 
     // Weighted sum of filters
     for (idx, weight) in &points {
@@ -135,26 +134,10 @@ pub fn interpolate(
             }
         }
 
-        // Add weighted delay values
-        // Delay can be:
-        // - per-measurement: M values
-        // - per-channel: M*R values
-        // - global per-receiver: R values, e.g. 2 for stereo. Matches C behavior.
-        if delay_values.len() == m {
-            // Single delay per measurement
-            delay_left += delay_values[*idx] * norm_weight;
-            delay_right += delay_values[*idx] * norm_weight;
-        } else if delay_values.len() >= m * r {
-            // Per-channel delay
-            let delay_offset = idx * r;
-            if delay_offset + 1 < delay_values.len() {
-                delay_left += delay_values[delay_offset] * norm_weight;
-                delay_right += delay_values[delay_offset + 1] * norm_weight;
-            }
-        } else if delay_values.len() >= r {
-            // Global delay values, one per receiver channel
-            delay_left += delay_values[0] * norm_weight;
-            delay_right += delay_values.get(1).copied().unwrap_or(delay_values[0]) * norm_weight;
+        if global_delays.is_none() {
+            let (left, right) = hrtf.delays_at(*idx);
+            delay_left += left * norm_weight;
+            delay_right += right * norm_weight;
         }
     }
 
@@ -205,8 +188,6 @@ fn add_closer_neighbor(
 /// Extract a single filter without interpolation.
 fn extract_filter(hrtf: &Hrtf, idx: usize, n: usize, r: usize) -> Option<InterpolatedFilter> {
     let ir_values = &hrtf.data_ir.values;
-    let delay_values = &hrtf.data_delay.values;
-    let m = hrtf.dimensions().m as usize;
 
     let ir_offset_left = idx * r * n;
     let ir_offset_right = ir_offset_left + n;
@@ -217,30 +198,7 @@ fn extract_filter(hrtf: &Hrtf, idx: usize, n: usize, r: usize) -> Option<Interpo
 
     let left = ir_values[ir_offset_left..ir_offset_left + n].to_vec();
     let right = ir_values[ir_offset_right..ir_offset_right + n].to_vec();
-
-    let (delay_left, delay_right) = if delay_values.len() == m {
-        (
-            delay_values.get(idx).copied().unwrap_or(0.0),
-            delay_values.get(idx).copied().unwrap_or(0.0),
-        )
-    } else if delay_values.len() >= m * r {
-        let offset = idx * r;
-        (
-            delay_values.get(offset).copied().unwrap_or(0.0),
-            delay_values.get(offset + 1).copied().unwrap_or(0.0),
-        )
-    } else if delay_values.len() >= r {
-        // Global delay values, one per receiver channel
-        (
-            delay_values.first().copied().unwrap_or(0.0),
-            delay_values
-                .get(1)
-                .copied()
-                .unwrap_or(delay_values.first().copied().unwrap_or(0.0)),
-        )
-    } else {
-        (0.0, 0.0)
-    };
+    let (delay_left, delay_right) = hrtf.delays_at(idx);
 
     Some(InterpolatedFilter {
         left,

@@ -1,9 +1,9 @@
-use winnow::error::ParserError;
+use winnow::prelude::*;
 use winnow::stream::{LocatingSlice, Location, Stateful, Stream};
 use winnow::token::take;
-use winnow::{error::ErrMode, prelude::*};
 
-use super::data_object::{DataObject, DataSpace, data_object};
+use super::data_object::{DataObject, data_object};
+use super::helpers::invalid_data;
 use super::super_block::{SuperBlock, super_block};
 
 pub(crate) type Input<'a> = Stateful<LocatingSlice<&'a [u8]>, State>;
@@ -15,7 +15,6 @@ pub(crate) struct State {
     size_of_offsets: u8,
     end_of_file_address: u64,
     recursive_counter: u32,
-    data_space: Option<DataSpace>,
 }
 
 impl State {
@@ -25,7 +24,6 @@ impl State {
             size_of_offsets: block.size_of_offsets,
             end_of_file_address: block.end_of_file_address,
             recursive_counter: 0,
-            data_space: None,
         }
     }
 
@@ -44,14 +42,6 @@ impl State {
 
     pub fn is_address_valid(&self, address: u64) -> bool {
         address > 0 && address < self.end_of_file_address
-    }
-
-    pub(crate) fn data_space(&self) -> Option<DataSpace> {
-        self.data_space.clone()
-    }
-
-    pub(crate) fn set_data_space(&mut self, data_space: DataSpace) {
-        self.data_space = Some(data_space);
     }
 
     pub(crate) fn recursive_counter(&self) -> u32 {
@@ -81,7 +71,7 @@ impl<'a> ParsedHdf<'a> {
     /// Use addresses from `root.child_directories` to navigate the tree.
     pub fn parse_child(&self, name: &str, address: u64) -> ModalResult<DataObject> {
         if !self.state.is_address_valid(address) {
-            return Err(ErrMode::assert(&self.data, "Invalid child object address"));
+            return Err(invalid_data("child object address"));
         }
 
         let input = LocatingSlice::new(self.data);
@@ -113,7 +103,7 @@ pub fn parse_with_children(input: &[u8]) -> ModalResult<ParsedHdf<'_>> {
     slice.reset(&cp);
 
     if super_block.end_of_file_address as usize != slice.eof_offset() {
-        return Err(ErrMode::assert(&slice, "File size mismatch"));
+        return Err(invalid_data("superblock end-of-file address"));
     }
 
     let state = State::new(&super_block);
@@ -147,7 +137,7 @@ pub fn parse(mut input: &[u8]) -> ModalResult<DataObject> {
             super_block.end_of_file_address,
             input.eof_offset()
         );
-        return Err(ErrMode::assert(&input, "File size mismatch"));
+        return Err(invalid_data("superblock end-of-file address"));
     }
 
     log::debug!(

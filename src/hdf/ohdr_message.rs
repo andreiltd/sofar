@@ -3,13 +3,12 @@ use winnow::combinator::{cond, cut_err, repeat};
 use winnow::stream::{Location, Offset, Stream};
 use winnow::token::{take, take_till};
 
-use winnow::error::{ErrMode, ParserError, StrContext};
+use winnow::error::{ErrMode, StrContext};
 use winnow::{ModalResult, Parser};
 
 use arrayvec::ArrayVec;
 use bitflags::bitflags;
 
-use crate::hdf::btree::tree;
 use crate::hdf::data_object::DataLayout;
 use crate::hdf::fractal_heap::Attribute;
 use crate::hdf::gcol::gcol_read;
@@ -17,7 +16,7 @@ use crate::hdf::gcol::gcol_read;
 use super::data_object::{
     AttributeInfo, DataFormat, DataObjectFlags, DataSpace, DataType, GroupInfo, LinkInfo,
 };
-use super::helpers::varint_size;
+use super::helpers::{invalid_data, varint_size};
 use super::parser::Input;
 
 const VALID_HEADER_MESSAGE_FLAGS: u8 = 0b00000101;
@@ -47,8 +46,9 @@ pub(crate) enum HeaderMessageKind {
     DataFill,
     DataLayout(Vec<u8>),
     GroupInfo(GroupInfo),
-    FilterPipeline,
+    FilterPipeline(Vec<u16>),
     Attribute(Option<Attribute>),
+    ChunkedLayout { addr: u64, dim: DataLayout },
     Continue { offset: u64, length: u64 },
     AttributeInfo(AttributeInfo),
 }
@@ -175,11 +175,7 @@ fn message_kind(
                 message_nil(header_size).parse_next(input)?;
                 HeaderMessageKind::Nil
             }
-            1 => {
-                let ds = message_data_space.parse_next(input)?;
-                input.state.set_data_space(ds.clone());
-                HeaderMessageKind::DataSpace(ds)
-            }
+            1 => HeaderMessageKind::DataSpace(message_data_space.parse_next(input)?),
             2 => {
                 let li = message_link_info.parse_next(input)?;
                 HeaderMessageKind::LinkInfo(li)
@@ -196,18 +192,12 @@ fn message_kind(
                 message_data_fill.parse_next(input)?;
                 HeaderMessageKind::DataFill
             }
-            8 => {
-                let data = message_data_layout.parse_next(input)?;
-                HeaderMessageKind::DataLayout(data)
-            }
+            8 => message_data_layout.parse_next(input)?,
             10 => {
                 let gi = message_group_info.parse_next(input)?;
                 HeaderMessageKind::GroupInfo(gi)
             }
-            11 => {
-                message_filter_pipeline.parse_next(input)?;
-                HeaderMessageKind::FilterPipeline
-            }
+            11 => HeaderMessageKind::FilterPipeline(message_filter_pipeline.parse_next(input)?),
             12 => {
                 let attr = message_attribute.parse_next(input)?;
                 HeaderMessageKind::Attribute(attr)
@@ -269,10 +259,7 @@ fn message_data_space(input: &mut Input) -> ModalResult<DataSpace> {
     let flags = le_u8.parse_next(input)?; // Remove the verify from here
 
     if version == 1 && flags & 2 != 0 {
-        return Err(ErrMode::assert(
-            input,
-            "Permutation in OHDR is not supported",
-        ));
+        return Err(invalid_data("OHDR dataspace permutation"));
     }
 
     let kind = match version {
@@ -482,10 +469,7 @@ fn message_data_type(input: &mut Input) -> ModalResult<DataType> {
                     }
                 }
                 _t => {
-                    return Err(ErrMode::assert(
-                        input,
-                        "object OHDR compound datatype message must have version 1 or 3",
-                    ));
+                    return Err(invalid_data("OHDR compound datatype version"));
                 }
             }
 
@@ -496,10 +480,7 @@ fn message_data_type(input: &mut Input) -> ModalResult<DataType> {
         // list
         9 => None,
         _t => {
-            return Err(ErrMode::assert(
-                input,
-                "object OHDR datatype message has unknown variable type",
-            ));
+            return Err(invalid_data("OHDR datatype class"));
         }
     };
 
@@ -572,7 +553,8 @@ fn message_data_fill(input: &mut Input) -> ModalResult<()> {
     Ok(())
 }
 
-fn message_data_layout(input: &mut Input) -> ModalResult<Vec<u8>> {
+/// Read directly stored data or retain the address and dimensions of a chunk index.
+fn message_data_layout(input: &mut Input) -> ModalResult<HeaderMessageKind> {
     let size_of_offsets = input.state.size_of_offsets();
     let size_of_lengths = input.state.size_of_lengths();
 
@@ -641,47 +623,17 @@ fn message_data_layout(input: &mut Input) -> ModalResult<Vec<u8>> {
                 data_layout_chunk.push(item);
             }
 
-            let data_size = data_layout_chunk.last().copied().unwrap() as u64;
-            let Some(data_space) = input.state.data_space() else {
-                return Err(ErrMode::assert(input, "Data space is not available"));
-            };
-
-            // SAFETY, we check if dimensionality is non zero, so here we can
-            // safely assume we have at least one element.
-            let data_size = data_space
-                .dimension_size
-                .iter()
-                .fold(data_size, |acc, s| u64::saturating_mul(acc, *s))
-                as usize;
-
-            if data_size > 0x1000_0000 {
-                return Err(ErrMode::assert(
-                    input,
-                    "Object OHDR message data layout, data size too large",
-                ));
-            }
-
-            // Note: The B-tree reader only supports data_space.dimensionality <= 3
-            // The layout dimensionality can be 4 (includes element size) even for 3D data
-            if input.state.is_address_valid(data_address) && data_space.dimensionality <= 3 {
-                // Use absolute seek to avoid underflow when data_address < cur_pos
-                let cp = input.checkpoint();
-                input.input.reset_to_start();
-                let _skip = take(data_address as usize).parse_next(input)?;
-                let data = tree(data_size, data_space, data_layout_chunk).parse_next(input)?;
-
-                input.reset(&cp);
-                data
-            } else {
-                vec![]
-            }
+            return Ok(HeaderMessageKind::ChunkedLayout {
+                addr: data_address,
+                dim: data_layout_chunk,
+            });
         }
         _ => {
             unreachable!();
         }
     };
 
-    Ok(data)
+    Ok(HeaderMessageKind::DataLayout(data))
 }
 
 fn message_group_info(input: &mut Input) -> ModalResult<GroupInfo> {
@@ -704,7 +656,8 @@ fn message_group_info(input: &mut Input) -> ModalResult<GroupInfo> {
     })
 }
 
-fn message_filter_pipeline(input: &mut Input) -> ModalResult<()> {
+/// Read filter IDs in write order, skipping names, parameters, and version 1 padding.
+fn message_filter_pipeline(input: &mut Input) -> ModalResult<Vec<u16>> {
     let version = le_u8
         .verify(|v| matches!(v, 1..=2))
         .context(StrContext::Label("Filter pipeline version"))
@@ -712,59 +665,48 @@ fn message_filter_pipeline(input: &mut Input) -> ModalResult<()> {
         .parse_next(input)?;
 
     let filters = le_u8
-        .verify(|f| *f < 32)
+        .verify(|f| *f <= 32)
         .context(StrContext::Label("Filters number"))
-        .context(StrContext::Expected("< 32".into()))
+        .context(StrContext::Expected("<= 32".into()))
         .parse_next(input)?;
 
-    let mut filter_id = |input: &mut Input| -> ModalResult<u16> {
-        le_u16
-            .context(StrContext::Label("Filter identification value"))
-            .parse_next(input)
-    };
-
-    match version {
-        1 => {
-            let _reserved = take(6usize)
-                .verify(|s: &[u8]| !s.iter().any(|x| *x != 0))
-                .context(StrContext::Label("Filters pipeline v1, reserved value"))
-                .context(StrContext::Expected("0".into()))
-                .parse_next(input)?;
-
-            for _ in 0..filters {
-                let filter_id_value = filter_id.parse_next(input)?;
-                let name_len = le_u16.parse_next(input)?;
-                let _flags = le_u16.parse_next(input)?;
-                let values = le_u16.verify(|v| *v <= 0x1000).parse_next(input)?;
-
-                log::info!("  filter {filter_id_value} namelen {name_len} values {values}");
-
-                let skip = ((name_len - 1) & !7) + 8;
-                take(skip).parse_next(input)?;
-                repeat(values as usize, le_u32)
-                    .map(|()| ())
-                    .parse_next(input)?;
-                cond((values & 1) == 1, le_u32).parse_next(input)?;
-            }
-        }
-        2 => {
-            for _ in 0..filters {
-                let filter_id_value = filter_id.parse_next(input)?;
-                let _flags = le_u16.parse_next(input)?;
-                let values = le_u16.verify(|v| *v <= 0x1000).parse_next(input)?;
-
-                log::info!("  filter {filter_id_value}");
-                repeat(values as usize, le_u32)
-                    .map(|()| ())
-                    .parse_next(input)?;
-            }
-        }
-        _ => {
-            unreachable!();
-        }
+    if version == 1 {
+        take(6usize)
+            .verify(|s: &[u8]| !s.iter().any(|x| *x != 0))
+            .context(StrContext::Label("Filters pipeline v1, reserved value"))
+            .context(StrContext::Expected("0".into()))
+            .parse_next(input)?;
     }
 
-    Ok(())
+    let mut ids = Vec::with_capacity(filters as usize);
+
+    for _ in 0..filters {
+        let id = le_u16.parse_next(input)?;
+        let name_len = if version == 1 || id >= 256 {
+            le_u16.parse_next(input)? as usize
+        } else {
+            0
+        };
+        let _flags = le_u16.parse_next(input)?;
+        let values = le_u16.verify(|v| *v <= 0x1000).parse_next(input)? as usize;
+
+        let name_bytes = if version == 1 {
+            name_len.next_multiple_of(8)
+        } else {
+            name_len
+        };
+
+        take(name_bytes).parse_next(input)?;
+        take(values * 4).parse_next(input)?;
+
+        if version == 1 && values % 2 == 1 {
+            le_u32.parse_next(input)?;
+        }
+
+        ids.push(id);
+    }
+
+    Ok(ids)
 }
 
 /// Parse OHDR Attribute message (type 0x0C).
@@ -976,7 +918,7 @@ fn message_continue(
         log::info!(" continue {offset:#x} {length:#x}");
 
         if input.state.recursive_counter() >= MAX_CONTINUATION_DEPTH {
-            return Err(ErrMode::assert(input, "Recursive problem"));
+            return Err(invalid_data("OHDR continuation depth"));
         }
 
         let cp = input.checkpoint();
