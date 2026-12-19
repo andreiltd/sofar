@@ -267,8 +267,10 @@ impl Renderer {
 
     /// Prepare a time-domain filter and install it.
     ///
-    /// Both ears must contain only finite taps. The filter is validated
-    /// before installation; on error the renderer is unchanged.
+    /// Both ears must contain only finite taps. Unless delays were enabled
+    /// with [`RendererBuilder::with_max_delay`], delay metadata is ignored
+    /// and the installed filter stores zero delays. On error the renderer
+    /// is unchanged.
     ///
     /// To update filters from another thread, use
     /// [`into_realtime`](Self::into_realtime).
@@ -314,7 +316,8 @@ impl Renderer {
     /// The renderer keeps its policies, installed filters, and processing
     /// history. Conversion allocates the mailbox and return queue, so call it
     /// outside the audio callback. The publisher allocates FFT scratch only
-    /// when using [`FilterPublisher::publish_filter`].
+    /// when using [`FilterPublisher::publish_filter`]. To share scratch across
+    /// sources, use [`FilterPublisher::prepare_with`] and [`FilterPublisher::publish`].
     ///
     /// ```
     /// use sofar::filter::Filter;

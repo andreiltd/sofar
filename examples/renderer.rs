@@ -7,7 +7,7 @@ use cpal::{
 use anyhow::{Context, Error, bail};
 use hound::WavReader;
 
-use sofar::reader::{Filter, OpenOptions, Sofar};
+use sofar::reader::{OpenOptions, Sofar};
 use sofar::render::{
     Error as RenderError, FilterTransition, RealtimeRenderer, Renderer, RendererPlan,
 };
@@ -145,12 +145,9 @@ pub fn run<R>(
 where
     R: Read + Send + 'static,
 {
-    let sample_rate = config.sample_rate as f32;
-    let filt_len = sofa.filter_len();
     let max_delay = sofa.max_delay();
 
-    let plan = RendererPlan::builder(filt_len)
-        .with_sample_rate(sample_rate)
+    let plan = RendererPlan::builder_for(&sofa)
         .with_partition_len(64)
         .build()?;
 
@@ -161,7 +158,7 @@ where
         .into_realtime();
 
     // A short WAV can finish before the rotation worker's first update.
-    let mut filter = Filter::new(filt_len);
+    let mut filter = sofa.new_filter();
     sofa.filter(1.0, 0.0, 0.0, &mut filter);
     publisher.publish_filter(&filter)?;
 

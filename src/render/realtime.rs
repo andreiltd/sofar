@@ -26,8 +26,8 @@ const RETURN_CAPACITY: usize = 8;
 ///
 /// Create both endpoints with [`Renderer::into_realtime`]. Publishing hands a
 /// filter to the renderer, which adopts it at its next partition boundary.
-/// Filters the renderer displaces come back to this endpoint, which frees them
-/// when publishing or reclaiming, so the audio thread never frees memory.
+/// Displaced filters return to this endpoint, which keeps at most one unshared
+/// filter for reuse and frees the rest off the audio thread.
 ///
 /// Updates are latest-wins: publishing replaces an update the renderer has not
 /// adopted yet. An ongoing crossfade finishes before the latest update starts.
@@ -46,36 +46,76 @@ pub struct FilterPublisher {
     mailbox: Arc<Mailbox>,
     /// Retired-owner queue consumer, drained off the audio thread.
     returned: HeapCons<PreparedFilter>,
+    /// Unshared spectra from a retired or superseded update.
+    spare: Option<PreparedFilter>,
 }
 
 impl FilterPublisher {
+    /// Prepare a filter for this renderer without publishing it.
+    ///
+    /// Share one FFT workspace across compatible publishers and stage all
+    /// updates before calling [`Self::publish`] on each. Preparation leaves
+    /// the pending update untouched and never creates a publisher workspace.
+    /// It reuses unshared filter storage when available, allocating otherwise.
+    ///
+    /// The result stores zero delays if the renderer ignores delays. Use
+    /// [`FilterTransform::prepare`] instead to retain delays for other renderers.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the renderer is disconnected, the transform's layout does not
+    /// match, the taps are invalid, or enabled delays are invalid or too long.
+    pub fn prepare_with(
+        &mut self,
+        transform: &mut FilterTransform,
+        filter: &Filter,
+    ) -> Result<PreparedFilter, Error> {
+        self.prepare(filter, Some(transform))
+    }
+
     /// Prepare a time-domain filter and publish it to the renderer.
     ///
     /// The first call on a connected publisher allocates its FFT workspace.
-    /// Each update allocates the prepared filter and frees filters the renderer
-    /// has returned. Nothing is published on error.
+    /// As with [`Self::prepare_with`], this reuses available filter storage
+    /// and ignores delay metadata if delays are disabled. Nothing is published
+    /// on error.
     ///
     /// # Errors
     ///
     /// - [`Error::RendererDisconnected`] if the renderer has been dropped. The
     ///   filter is not prepared.
-    /// - The errors of [`FilterTransform::prepare`] for invalid filters.
+    /// - The errors of [`FilterTransform::prepare`] for invalid taps or enabled delays.
     /// - [`Error::DelayExceedsCapacity`] if a delay exceeds the renderer's
     ///   maximum delay.
     pub fn publish_filter(&mut self, filter: &Filter) -> Result<(), Error> {
-        self.reclaim();
+        let prepared = self.prepare(filter, None)?;
 
-        // Skip preparation when no renderer can adopt the filter.
-        if !self.is_connected() {
-            return Err(Error::RendererDisconnected);
-        }
+        self.publish(prepared).map_err(|error| error.reason)
+    }
 
-        let filter = self
-            .transform
-            .get_or_insert_with(|| self.plan.filter_transform())
-            .prepare(filter)?;
+    /// Use the caller's compatible workspace or lazily allocate our own.
+    fn prepare(
+        &mut self,
+        filter: &Filter,
+        transform: Option<&mut FilterTransform>,
+    ) -> Result<PreparedFilter, Error> {
+        self.begin_update()?;
 
-        self.publish(filter).map_err(|error| error.reason)
+        let transform = match transform {
+            Some(transform) => {
+                self.plan.0.layout.validate(transform.plan.0.layout)?;
+                transform
+            }
+            None => self
+                .transform
+                .get_or_insert_with(|| self.plan.filter_transform()),
+        };
+
+        let delays = self
+            .plan
+            .validate_time_domain_filter(filter, Some(self.options))?;
+
+        transform.prepare_validated(filter, delays, self.spare.take())
     }
 
     /// Validate and publish a filter that is already prepared, for example
@@ -85,30 +125,49 @@ impl FilterPublisher {
     /// Invalid updates retain ownership in the error and leave the existing
     /// pending update unchanged.
     pub fn publish(&mut self, filter: PreparedFilter) -> Result<(), FilterUpdateError> {
-        self.reclaim();
+        let validation = self
+            .begin_update()
+            .and_then(|()| self.options.validate_filter(&self.plan, &filter));
 
-        if !self.is_connected() {
-            return Err(FilterUpdateError {
-                reason: Error::RendererDisconnected,
-                filter,
-            });
-        }
-
-        if let Err(reason) = self.options.validate_filter(&self.plan, &filter) {
+        if let Err(reason) = validation {
             return Err(FilterUpdateError { reason, filter });
         }
 
-        // Replacing the slot reclaims an unconsumed update on this worker thread.
-        drop(self.mailbox.replace(Some(filter)));
+        if let Some(superseded) = self.mailbox.replace(Some(filter)) {
+            self.recycle(superseded);
+        }
 
         Ok(())
     }
 
-    /// Free filters returned by the renderer on this non-real-time thread.
+    /// Drain returned filters before preparing or publishing an update.
+    fn begin_update(&mut self) -> Result<(), Error> {
+        if !self.is_connected() {
+            self.reclaim();
+            return Err(Error::RendererDisconnected);
+        }
+
+        while let Some(filter) = self.returned.try_pop() {
+            self.recycle(filter);
+        }
+
+        Ok(())
+    }
+
+    /// Keep one reusable owner without retaining filters shared with a cache.
+    fn recycle(&mut self, mut filter: PreparedFilter) {
+        if self.spare.is_none() && Arc::get_mut(&mut filter.0).is_some() {
+            self.spare = Some(filter);
+        }
+    }
+
+    /// Free the spare and all returned filters on this non-real-time thread.
     ///
-    /// Publishing also reclaims. Call this periodically when no further
-    /// filters are being published.
+    /// Preparation and publication already drain the return queue. Call this
+    /// when idle to release the storage they retain for the next update.
     pub fn reclaim(&mut self) {
+        self.spare = None;
+
         while self.returned.try_pop().is_some() {}
     }
 
@@ -178,6 +237,7 @@ impl RealtimeRenderer {
             options: renderer.options(),
             mailbox: Arc::clone(&mailbox),
             returned: returns,
+            spare: None,
         };
 
         let renderer = Self {

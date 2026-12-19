@@ -230,6 +230,19 @@ fn oversized_delay_update_retains_ownership_and_preserves_active_filter() {
     assert_close(&left, &[0.5; 4]);
 }
 
+/// A renderer without delay lines must accept signed SOFA delays and store zeros.
+#[test]
+fn set_filter_ignores_disabled_delays() {
+    let mut renderer = Renderer::new(&plan(1, 4));
+    let mut filter = tap(1, 1.0, [0, 8]);
+    filter.ldelay = -1.0 / SAMPLE_RATE;
+
+    renderer.set_filter(&filter).unwrap();
+
+    assert_eq!(renderer.engine.filter().unwrap().delay_samples(), [0, 0]);
+    assert_eq!(render(&mut renderer, [1.0; 4]), [[1.0; 4]; 2]);
+}
+
 #[test]
 fn rejected_time_domain_updates_preserve_the_active_filter() {
     let mut renderer = renderer_fixture()

@@ -3,6 +3,8 @@ use std::sync::Arc;
 
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex};
 
+use crate::reader::Sofar;
+
 use super::filter::FilterLayout;
 use super::{Error, FilterTransform, PreparedFilter};
 
@@ -46,6 +48,14 @@ impl RendererPlan {
                 partition_len: DEFAULT_PARTITION_LEN,
             },
         }
+    }
+
+    /// Start a plan with the reader's filter length and sample rate after any resampling.
+    ///
+    /// The builder does not borrow the reader. Partition length defaults to
+    /// the same value as [`Self::builder`].
+    pub fn builder_for(sofa: &Sofar) -> RendererPlanBuilder {
+        Self::builder(sofa.filter_len()).with_sample_rate(sofa.sample_rate())
     }
 
     /// Sample rate in hertz, used to convert filter delays to samples.

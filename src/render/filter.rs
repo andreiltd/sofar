@@ -5,7 +5,7 @@ use realfft::num_complex::Complex;
 
 use crate::filter::Filter;
 
-use super::{Error, RendererPlan};
+use super::{DelayMode, Error, RendererOptions, RendererPlan};
 
 /// Reason a prepared filter cannot be used with a renderer's FFT layout.
 #[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
@@ -131,10 +131,10 @@ impl fmt::Debug for PreparedFilter {
 
 /// Reusable FFT workspace for preparing filters outside the audio callback.
 ///
-/// Preparation reuses scratch buffers but allocates the returned filter's
-/// immutable stereo spectra. Construction and cloning also allocate scratch.
-/// [`FilterPublisher::publish_filter`](super::FilterPublisher::publish_filter)
-/// prepares filters with its own transform.
+/// [`Self::prepare`] reuses scratch buffers but allocates the returned
+/// filter's immutable stereo spectra. Construction and cloning allocate scratch.
+/// Use [`FilterPublisher::prepare_with`](super::FilterPublisher::prepare_with)
+/// to reuse storage returned by a particular renderer.
 #[derive(Clone)]
 pub struct FilterTransform {
     /// Shared layout and FFT plans used for preparation.
@@ -160,10 +160,19 @@ impl FilterTransform {
     /// return [`Error::NonFiniteFilterTap`]. Delays must be finite, nonnegative,
     /// and representable in samples. Their maximum is a renderer option.
     pub fn prepare(&mut self, filter: &Filter) -> Result<PreparedFilter, Error> {
-        let delays = self.plan.validate_time_domain_filter(filter)?;
+        let delays = self.plan.validate_time_domain_filter(filter, None)?;
 
-        // Allocate stereo spectra only after both channels and delays are valid.
-        let mut prepared = self.plan.allocate_filter();
+        self.prepare_validated(filter, delays, None)
+    }
+
+    /// Transform validated taps and delays, reusing unshared storage of the same layout.
+    pub(crate) fn prepare_validated(
+        &mut self,
+        filter: &Filter,
+        delays: [usize; 2],
+        storage: Option<PreparedFilter>,
+    ) -> Result<PreparedFilter, Error> {
+        let mut prepared = storage.unwrap_or_else(|| self.plan.allocate_filter());
 
         self.plan.transform_filter(
             filter,
@@ -187,7 +196,14 @@ impl fmt::Debug for FilterTransform {
 
 impl RendererPlan {
     /// Validate both tap buffers and return their delays in whole samples.
-    pub(super) fn validate_time_domain_filter(&self, filter: &Filter) -> Result<[usize; 2], Error> {
+    ///
+    /// Standalone preparation retains delays for use by any compatible renderer.
+    /// A bound renderer ignores them entirely or enforces its configured limit.
+    pub(super) fn validate_time_domain_filter(
+        &self,
+        filter: &Filter,
+        options: Option<RendererOptions>,
+    ) -> Result<[usize; 2], Error> {
         let channels = [&filter.left, &filter.right];
 
         for taps in channels {
@@ -199,15 +215,22 @@ impl RendererPlan {
             }
         }
 
-        let delays = [
-            delay_samples(filter.ldelay, self.sample_rate())?,
-            delay_samples(filter.rdelay, self.sample_rate())?,
-        ];
+        let delays = match options {
+            Some(options) if options.delays == DelayMode::Disabled => [0; 2],
+            _ => [
+                delay_samples(filter.ldelay, self.sample_rate())?,
+                delay_samples(filter.rdelay, self.sample_rate())?,
+            ],
+        };
 
         for taps in channels {
             if let Some(index) = taps.iter().position(|tap| !tap.is_finite()) {
                 return Err(Error::NonFiniteFilterTap { index });
             }
+        }
+
+        if let Some(options) = options {
+            options.validate_delays(delays)?;
         }
 
         Ok(delays)

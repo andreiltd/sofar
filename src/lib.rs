@@ -16,7 +16,7 @@
 //! # Example
 //!
 //! ```no_run
-//! use sofar::reader::{Filter, OpenOptions};
+//! use sofar::reader::OpenOptions;
 //!
 //! // Open sofa file, resample HRTF data if needed to 44_100
 //! let sofa = OpenOptions::new()
@@ -24,8 +24,7 @@
 //!     .open("my/sofa/file.sofa")
 //!     .unwrap();
 //!
-//! let filt_len = sofa.filter_len();
-//! let mut filter = Filter::new(filt_len);
+//! let mut filter = sofa.new_filter();
 //!
 //! // Get filter at position
 //! sofa.filter(0.0, 1.0, 0.0, &mut filter);
@@ -35,8 +34,7 @@
 //! # {
 //! use sofar::render::{Renderer, RendererPlan};
 //!
-//! let plan = RendererPlan::builder(filt_len)
-//!     .with_sample_rate(sofa.sample_rate())
+//! let plan = RendererPlan::builder_for(&sofa)
 //!     .with_partition_len(64)
 //!     .build()
 //!     .unwrap();

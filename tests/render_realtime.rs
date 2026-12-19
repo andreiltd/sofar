@@ -135,6 +135,57 @@ fn nearest_lookup_reuses_filter_storage() {
     assert_eq!(filter.right.as_ref(), [-0.125, 0.875, 0.0]);
 }
 
+/// After two installations the first filter is available for reuse by the worker.
+#[test]
+fn staged_updates_reuse_returned_filter_storage() {
+    let plan = plan();
+    let mut transform = plan.filter_transform();
+    let (mut publisher, mut renderer) = Renderer::new(&plan).into_realtime();
+    let mut filter = Filter::new(plan.filter_len());
+    let mut left = [0.0; 4];
+    filter.left[0] = 1.0;
+
+    for _ in 0..2 {
+        let staged = publisher.prepare_with(&mut transform, &filter).unwrap();
+        publisher.publish(staged).unwrap();
+        renderer
+            .process_block(&[1.0; 4], &mut left, &mut [0.0; 4])
+            .unwrap();
+    }
+
+    filter.left[0] = 0.5;
+
+    without_allocations(|| {
+        let staged = publisher.prepare_with(&mut transform, &filter).unwrap();
+        publisher.publish(staged).unwrap();
+    });
+
+    renderer
+        .process_block(&[1.0; 4], &mut left, &mut [0.0; 4])
+        .unwrap();
+    assert_eq!(left, [0.5; 4]);
+}
+
+/// Updates arriving faster than the audio callback can reuse the superseded filter.
+#[test]
+fn publish_filter_reuses_superseded_storage() {
+    let (mut publisher, mut renderer) = Renderer::new(&plan()).into_realtime();
+    let mut filter = Filter::new(renderer.plan().filter_len());
+    filter.ldelay = -1.0;
+
+    publisher.publish_filter(&filter).unwrap();
+    publisher.publish_filter(&filter).unwrap();
+
+    filter.left[0] = 0.25;
+    without_allocations(|| publisher.publish_filter(&filter)).unwrap();
+
+    let mut left = [0.0; 4];
+    renderer
+        .process_block(&[1.0; 4], &mut left, &mut [0.0; 4])
+        .unwrap();
+    assert_eq!(left, [0.25; 4]);
+}
+
 #[test]
 fn steady_state_set_filter_neither_allocates_nor_frees_storage() {
     for transition in [FilterTransition::Immediate, FilterTransition::crossfade(9)] {

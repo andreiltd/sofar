@@ -9,12 +9,10 @@
 //!
 //! ```no_run
 //! use sofar::reader::Sofar;
-//! use sofar::reader::Filter;
 //!
 //! let sofa = Sofar::open("path/to/file.sofa").unwrap();
-//! let filt_len = sofa.filter_len();
+//! let mut filter = sofa.new_filter();
 //!
-//! let mut filter = Filter::new(filt_len);
 //! sofa.filter(0.0, 1.0, 0.0, &mut filter);
 //! ```
 //!
@@ -40,9 +38,7 @@
 
 use std::path::Path;
 
-use crate::sofa::{
-    Hrtf, Lookup, Neighborhood, copy_measurement, interpolate, normalize, resample, validate,
-};
+use crate::sofa::{Neighborhood, copy_measurement, interpolate, normalize, resample, validate};
 
 const DEFAULT_NORMALIZED: bool = true;
 const DEFAULT_SAMPLE_RATE: f32 = 48000.0;
@@ -209,6 +205,7 @@ impl Default for OpenOptions {
 }
 
 pub use crate::filter::Filter;
+pub use crate::sofa::{Hrtf, Lookup};
 
 /// SOFA reader providing access to HRTF filter data.
 ///
@@ -256,6 +253,13 @@ impl Sofar {
         self.filter_len
     }
 
+    /// Allocate a zeroed stereo filter sized for this reader after any resampling.
+    ///
+    /// Reuse it across calls to [`Self::filter`] and [`Self::filter_nointerp`].
+    pub fn new_filter(&self) -> Filter {
+        Filter::new(self.filter_len())
+    }
+
     /// Get the HRTF filter for a given cartesian position using interpolation.
     ///
     /// Uses inverse distance weighting to combine the nearest measurement with
@@ -276,10 +280,10 @@ impl Sofar {
     /// # Example
     ///
     /// ```no_run
-    /// use sofar::reader::{Sofar, Filter};
+    /// use sofar::reader::Sofar;
     ///
     /// let sofa = Sofar::open("path/to/file.sofa").unwrap();
-    /// let mut filter = Filter::new(sofa.filter_len());
+    /// let mut filter = sofa.new_filter();
     ///
     /// // Get filter for a source 1 meter in front
     /// sofa.filter(1.0, 0.0, 0.0, &mut filter);
@@ -344,8 +348,8 @@ impl Sofar {
     /// Interpolated delays are weighted averages of measured delays, so they
     /// never exceed this value. Pass it to
     /// [`RendererBuilder::with_max_delay`](crate::render::RendererBuilder::with_max_delay)
-    /// to accept every filter returned by [`filter`](Self::filter) and
-    /// [`filter_nointerp`](Self::filter_nointerp).
+    /// for files with finite, nonnegative delays. For files with negative
+    /// delays, leave renderer delays disabled.
     ///
     /// SOFA delays may include propagation delay, so this can be much longer
     /// than interaural time differences, which stay below about 1 ms.

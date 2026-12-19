@@ -22,7 +22,7 @@ Based on the [`libmysofa`] C library by Christian Hoene / Symonics GmbH.
 ## Example
 
 ```rust
-use sofar::reader::{Filter, OpenOptions};
+use sofar::reader::OpenOptions;
 use sofar::render::{Renderer, RendererPlan};
 
 // Open sofa file, resample HRTF data if needed to 44_100
@@ -31,14 +31,12 @@ let sofa = OpenOptions::new()
     .open("my/sofa/file.sofa")
     .unwrap();
 
-let filt_len = sofa.filter_len();
-let mut filter = Filter::new(filt_len);
+let mut filter = sofa.new_filter();
 
 // Get filter at position
 sofa.filter(0.0, 1.0, 0.0, &mut filter);
 
-let plan = RendererPlan::builder(filt_len)
-    .with_sample_rate(sofa.sample_rate())
+let plan = RendererPlan::builder_for(&sofa)
     .with_partition_len(64)
     .build()
     .unwrap();
@@ -93,12 +91,20 @@ publisher.publish_filter(&filter).unwrap();
 render.process_block(&input, &mut left, &mut right).unwrap();
 ```
 
+To stage updates for several sources, share a `plan.filter_transform()`
+workspace across their publishers. `publisher.prepare_with(&mut transform,
+&filter)?` returns a prepared filter without publishing it. Once all sources
+are ready, call `publisher.publish(prepared)?` for each one.
+
+- **Delays:** `set_filter`, `prepare_with` and `publish_filter` ignore delay
+  metadata unless delays are enabled. Standalone `FilterTransform::prepare`
+  preserves delays for reuse and always requires finite, nonnegative values.
 - **Latest wins:** publishing replaces a filter the renderer has not adopted
   yet; a running crossfade finishes before the next one starts.
 - **Validation:** invalid filters are rejected on the worker and never reach
   the renderer. `publish` sends already prepared filters, such as cached ones.
-- **Memory:** displaced filters return to the publisher, which frees them when
-  publishing or on `reclaim()`.
+- **Memory:** the publisher keeps at most one unshared displaced filter for
+  reuse. Call `reclaim()` when idle to free it and any returned filters.
 - **Shutdown:** once the renderer is dropped, publishing returns
   `Error::RendererDisconnected`. Drop the renderer outside the audio callback;
   the publisher can be dropped at any time.
