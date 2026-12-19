@@ -8,7 +8,6 @@ authors = ["Tomasz Andrzejak <andreiltd@gmail.com>"]
 keywords = ["libmysofa", "hrtf", "aes69"]
 description = "Pure Rust SOFA/HRTF reader and renderer"
 repository = "https://github.com/andreiltd/sofar"
-homepage = "https://github.com/andreiltd/sofar"
 categories = ["algorithms", "filesystem", "multimedia::audio"]
 
 [features]

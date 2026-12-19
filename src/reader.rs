@@ -41,8 +41,7 @@
 use std::path::Path;
 
 use crate::sofa::{
-    Hrtf, InterpolatedFilter, Lookup, Neighborhood, get_filter_nointerp, interpolate, normalize,
-    resample, validate,
+    Hrtf, Lookup, Neighborhood, copy_measurement, interpolate, normalize, resample, validate,
 };
 
 const DEFAULT_NORMALIZED: bool = true;
@@ -264,6 +263,9 @@ impl Sofar {
     /// Nonzero positions outside the measured radius range are clamped to its
     /// nearest boundary before interpolation, preserving their direction.
     ///
+    /// Writes directly into `filter` without allocating. Each channel is
+    /// truncated or zero-padded to fit its buffer.
+    ///
     /// # Arguments
     ///
     /// * `x` - Forward/backward position in meters
@@ -284,20 +286,12 @@ impl Sofar {
     /// ```
     pub fn filter(&self, x: f32, y: f32, z: f32, filter: &mut Filter) {
         let mut position = [x, y, z];
+        let delays = self
+            .lookup
+            .find_mut(&mut position)
+            .and_then(|idx| interpolate(&self.hrtf, &self.neighborhood, idx, &position, filter));
 
-        if let Some(nearest_idx) = self.lookup.find_mut(&mut position)
-            && let Some(interp) =
-                interpolate(&self.hrtf, &self.neighborhood, nearest_idx, &position)
-        {
-            self.fill_filter(filter, &interp);
-            return;
-        }
-
-        // Fallback: zero filter
-        filter.left.iter_mut().for_each(|s| *s = 0.0);
-        filter.right.iter_mut().for_each(|s| *s = 0.0);
-        filter.ldelay = 0.0;
-        filter.rdelay = 0.0;
+        self.finish_filter(filter, delays);
     }
 
     /// Get the HRTF filter for a given position without interpolation.
@@ -305,40 +299,29 @@ impl Sofar {
     /// Returns the nearest measurement without blending with neighbors.
     /// Faster than [`filter`](Sofar::filter) but may produce audible
     /// discontinuities when the source position changes.
+    /// Like [`filter`](Sofar::filter), this reuses both buffers without allocating.
     pub fn filter_nointerp(&self, x: f32, y: f32, z: f32, filter: &mut Filter) {
-        let position = [x, y, z];
+        let delays = self
+            .lookup
+            .find(&[x, y, z])
+            .and_then(|idx| copy_measurement(&self.hrtf, idx, filter));
 
-        if let Some(nearest_idx) = self.lookup.find(&position)
-            && let Some(interp) = get_filter_nointerp(&self.hrtf, nearest_idx)
-        {
-            self.fill_filter(filter, &interp);
-            return;
-        }
-
-        // Fallback: zero filter
-        filter.left.iter_mut().for_each(|s| *s = 0.0);
-        filter.right.iter_mut().for_each(|s| *s = 0.0);
-        filter.ldelay = 0.0;
-        filter.rdelay = 0.0;
+        self.finish_filter(filter, delays);
     }
 
-    fn fill_filter(&self, filter: &mut Filter, interp: &InterpolatedFilter) {
-        let copy_len = interp.left.len().min(filter.left.len());
-        filter.left[..copy_len].copy_from_slice(&interp.left[..copy_len]);
-        if copy_len < filter.left.len() {
-            filter.left[copy_len..].iter_mut().for_each(|s| *s = 0.0);
-        }
+    /// Convert sample delays to seconds, or silence both ears if lookup failed.
+    fn finish_filter(&self, filter: &mut Filter, delays: Option<(f32, f32)>) {
+        let Some((left, right)) = delays else {
+            filter.left.fill(0.0);
+            filter.right.fill(0.0);
+            filter.ldelay = 0.0;
+            filter.rdelay = 0.0;
+            return;
+        };
 
-        let copy_len = interp.right.len().min(filter.right.len());
-        filter.right[..copy_len].copy_from_slice(&interp.right[..copy_len]);
-        if copy_len < filter.right.len() {
-            filter.right[copy_len..].iter_mut().for_each(|s| *s = 0.0);
-        }
-
-        // Convert delay from samples to seconds
         let sample_rate = self.hrtf.sample_rate();
-        filter.ldelay = interp.delay_left / sample_rate;
-        filter.rdelay = interp.delay_right / sample_rate;
+        filter.ldelay = left / sample_rate;
+        filter.rdelay = right / sample_rate;
     }
 
     /// Get access to the underlying HRTF data.

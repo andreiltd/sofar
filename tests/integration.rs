@@ -1,5 +1,7 @@
 //! Integration tests matching the libmysofa C test suite.
 
+use std::assert_matches;
+
 use sofar::reader::{Filter, OpenOptions, Sofar};
 #[cfg(feature = "dsp")]
 use sofar::render::{Renderer, RendererPlan};
@@ -30,7 +32,7 @@ fn four_dimensional_data_ir_is_rejected() {
     setup();
     let result = Sofar::open(test_path("D1_48K_24bit_0.3s_FIR_SOFA.sofa"));
 
-    assert!(matches!(result, Err(sofar::reader::Error::Parse(_))));
+    assert_matches!(result.err(), Some(sofar::reader::Error::Parse(_)));
 }
 
 #[test]

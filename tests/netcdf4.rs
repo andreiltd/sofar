@@ -208,6 +208,45 @@ fn global_delays_at_measured_positions() {
     assert_eq!((filter.ldelay, filter.rdelay), expected);
 }
 
+/// Whole-sample SOFA delays must survive the round trip through seconds at 48 kHz.
+#[cfg(feature = "dsp")]
+#[test]
+fn global_delays_render_at_the_measured_samples() {
+    use sofar::render::{Renderer, RendererPlan};
+
+    let sofa = OpenOptions::new()
+        .normalized(false)
+        .open_data(GLOBAL_DELAY)
+        .unwrap();
+
+    let mut filter = Filter::new(sofa.filter_len());
+    sofa.filter_nointerp(1.0, 0.0, 0.0, &mut filter);
+
+    let plan = RendererPlan::builder(sofa.filter_len())
+        .with_sample_rate(sofa.sample_rate())
+        .with_partition_len(8)
+        .build()
+        .unwrap();
+
+    let mut renderer = Renderer::builder(&plan)
+        .with_max_delay(sofa.max_delay())
+        .build()
+        .unwrap();
+
+    renderer.set_filter(&filter).unwrap();
+
+    let mut input = [0.0; 8];
+    input[0] = 1.0;
+    let [mut left, mut right] = [[0.0; 8]; 2];
+
+    renderer
+        .process_block(&input, &mut left, &mut right)
+        .unwrap();
+
+    assert_eq!(left.iter().position(|s| s.abs() > 0.5), Some(3));
+    assert_eq!(right.iter().position(|s| s.abs() > 0.5), Some(7));
+}
+
 /// Interpolation blends the two impulses but leaves each ear's global delay unchanged.
 #[test]
 fn global_delays_between_measurements() {

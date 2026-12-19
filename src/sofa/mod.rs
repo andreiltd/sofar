@@ -18,7 +18,7 @@ mod types;
 mod validate;
 
 pub use error::Error;
-pub use interpolate::{InterpolatedFilter, get_filter_nointerp, interpolate};
+pub(crate) use interpolate::{copy_measurement, interpolate};
 pub use lookup::Lookup;
 pub use loudness::normalize;
 pub use neighbors::Neighborhood;

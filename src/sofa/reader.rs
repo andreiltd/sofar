@@ -500,6 +500,8 @@ fn convert_array_to_cartesian_if_spherical(array: &mut super::types::Array) {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     /// Parse the bundled 8 × 2 × 16 impulse set before SOFA-level validation.
@@ -515,10 +517,10 @@ mod tests {
             .child_directories
             .retain(|dir| dir.name != "Data.IR");
 
-        assert!(matches!(
+        assert_matches!(
             Hrtf::from_parsed_hdf(&file),
             Err(Error::MissingArray("Data.IR"))
-        ));
+        );
     }
 
     /// A correctly shaped dataset with nonnumeric elements is not a silent FIR.
@@ -535,10 +537,10 @@ mod tests {
         };
         ir.data.fill(b'A');
 
-        assert!(matches!(
+        assert_matches!(
             Hrtf::decode_ir(&ir),
             Err(Error::UnsupportedDataType("Data.IR"))
-        ));
+        );
     }
 
     /// All taps declared by the dataspace must be present in the payload.
@@ -550,14 +552,14 @@ mod tests {
             .unwrap();
         ir.data.truncate(ir.data.len() - 8);
 
-        assert!(matches!(
+        assert_matches!(
             Hrtf::decode_ir(&ir),
             Err(Error::InvalidArraySize {
                 name: "Data.IR",
                 expected: 256,
                 actual: 255
             })
-        ));
+        );
     }
 
     /// An M × 1 column with the same two values as an I × R row is two mono delays.
