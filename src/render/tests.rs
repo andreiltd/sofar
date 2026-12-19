@@ -216,13 +216,13 @@ fn oversized_delay_update_retains_ownership_and_preserves_active_filter() {
 
     let error = renderer.set_prepared_filter(filter).unwrap_err();
 
-    assert!(matches!(
+    assert_matches!(
         error.reason,
         Error::DelayExceedsCapacity {
             delay_samples: 9,
             max_samples: 8
         }
-    ));
+    );
     assert!(original.ptr_eq(&Arc::downgrade(&error.filter.0)));
 
     let [left, _] = render(&mut renderer, [1.0; 4]);
@@ -413,38 +413,38 @@ fn debug_output_summarizes_layout_and_policies() {
 #[test]
 fn invalid_sample_rates_are_rejected() {
     for sample_rate in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::from_bits(1)] {
-        assert!(matches!(
+        assert_matches!(
             RendererPlan::builder(1)
                 .with_sample_rate(sample_rate)
                 .build(),
             Err(Error::InvalidSampleRate { .. })
-        ));
+        );
     }
 }
 
 #[test]
 fn invalid_filter_and_partition_lengths_are_rejected() {
-    assert!(matches!(
+    assert_matches!(
         RendererPlan::builder(0).build(),
         Err(Error::ZeroFilterLength)
-    ));
+    );
 
-    assert!(matches!(
+    assert_matches!(
         RendererPlan::builder(1).with_partition_len(0).build(),
         Err(Error::InvalidPartitionLength { partition_len: 0 })
-    ));
+    );
 
-    assert!(matches!(
+    assert_matches!(
         RendererPlan::builder(1)
             .with_partition_len(usize::MAX)
             .build(),
         Err(Error::LayoutTooLarge)
-    ));
+    );
 
-    assert!(matches!(
+    assert_matches!(
         RendererPlan::builder(usize::MAX).build(),
         Err(Error::LayoutTooLarge)
-    ));
+    );
 }
 
 #[test]
@@ -453,7 +453,7 @@ fn zero_crossfade_durations_are_rejected() {
         .with_filter_transition(crossfade(0))
         .build();
 
-    assert!(matches!(result, Err(Error::InvalidCrossfadeDuration)));
+    assert_matches!(result, Err(Error::InvalidCrossfadeDuration));
 }
 
 #[test]
@@ -461,16 +461,16 @@ fn invalid_max_delays_are_rejected() {
     let plan = plan(1, 4);
 
     for seconds in [-1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
-        assert!(matches!(
+        assert_matches!(
             Renderer::builder(&plan).with_max_delay(seconds).build(),
             Err(Error::InvalidDelay { .. })
-        ));
+        );
     }
 
-    assert!(matches!(
+    assert_matches!(
         Renderer::builder(&plan).with_max_delay(1e16).build(),
         Err(Error::DelayCapacityTooLarge { .. })
-    ));
+    );
 }
 
 #[test]
@@ -484,17 +484,30 @@ fn max_delay_rounds_up_to_whole_samples() {
 
     renderer.set_filter(&tap(1, 1.0, [9, 0])).unwrap();
 
-    assert!(matches!(
+    assert_matches!(
         renderer.set_filter(&tap(1, 1.0, [0, 10])),
         Err(Error::DelayExceedsCapacity {
             delay_samples: 10,
             max_samples: 9
         })
-    ));
+    );
 
     let zero = renderer_fixture().with_max_delay(0.0).build().unwrap();
 
     assert_eq!(zero.options().max_delay_samples(), Some(0));
+}
+
+/// Even the representable delay immediately below a whole sample must truncate.
+#[test]
+fn transform_truncates_fractional_delays() {
+    let plan = plan(1, 4);
+    let mut filter = Filter::new(1);
+    filter.ldelay = seconds(7).next_down();
+    filter.rdelay = 2.75 / SAMPLE_RATE;
+
+    let prepared = plan.filter_transform().prepare(&filter).unwrap();
+
+    assert_eq!(prepared.delay_samples(), [6, 2]);
 }
 
 #[test]
@@ -505,18 +518,12 @@ fn transform_rejects_invalid_delays() {
         let mut filter = tap(1, 1.0, [0, 0]);
         filter.ldelay = delay;
 
-        assert!(matches!(
-            transform.prepare(&filter),
-            Err(Error::InvalidDelay { .. })
-        ));
+        assert_matches!(transform.prepare(&filter), Err(Error::InvalidDelay { .. }));
 
         filter.ldelay = 0.0;
         filter.rdelay = delay;
 
-        assert!(matches!(
-            transform.prepare(&filter),
-            Err(Error::InvalidDelay { .. })
-        ));
+        assert_matches!(transform.prepare(&filter), Err(Error::InvalidDelay { .. }));
     }
 }
 
@@ -545,13 +552,13 @@ fn transform_rejects_either_mismatched_channel() {
             rdelay: 0.0,
         };
 
-        assert!(matches!(
+        assert_matches!(
             transform.prepare(&filter),
             Err(Error::InvalidFilterLength {
                 actual: 2,
                 expected: 1
             })
-        ));
+        );
     }
 }
 
@@ -598,10 +605,10 @@ fn prepared_filter_reports_layout_and_structured_mismatches() {
         let mut renderer = Renderer::new(&destination);
         let error = renderer.set_prepared_filter(filter.clone()).unwrap_err();
 
-        assert!(matches!(
+        assert_matches!(
             error.reason,
             Error::IncompatiblePreparedFilter { mismatch: actual } if actual == mismatch
-        ));
+        );
         assert!(Arc::ptr_eq(&filter.0, &error.filter.0));
     }
 
@@ -909,13 +916,13 @@ fn invalid_block_lengths_preserve_output_and_history() {
     let mut left = [10.0; 3];
     let mut right = [20.0; 3];
 
-    assert!(matches!(
+    assert_matches!(
         renderer.process_block(&[1.0; 3], &mut left, &mut right),
         Err(Error::InvalidInputOutputLen {
             actual: 3,
             partition_len: 4
         })
-    ));
+    );
 
     assert!(
         renderer

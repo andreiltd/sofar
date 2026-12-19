@@ -36,8 +36,10 @@ const RETURN_CAPACITY: usize = 8;
 /// time; the renderer keeps rendering its current filters and frees returned
 /// filters when it is dropped.
 pub struct FilterPublisher {
-    /// FFT workspace for the bound renderer's plan.
-    transform: FilterTransform,
+    /// Shared plan used to validate prepared filters.
+    plan: RendererPlan,
+    /// Reusable FFT workspace needed only for time-domain filters.
+    transform: Option<FilterTransform>,
     /// Bound renderer's policies, including its delay-capacity limit.
     options: RendererOptions,
     /// Latest-update slot; replaced owners are reclaimed by the publisher.
@@ -49,8 +51,9 @@ pub struct FilterPublisher {
 impl FilterPublisher {
     /// Prepare a time-domain filter and publish it to the renderer.
     ///
-    /// This allocates the prepared filter and frees filters the renderer has
-    /// returned. Nothing is published on error.
+    /// The first call on a connected publisher allocates its FFT workspace.
+    /// Each update allocates the prepared filter and frees filters the renderer
+    /// has returned. Nothing is published on error.
     ///
     /// # Errors
     ///
@@ -67,7 +70,10 @@ impl FilterPublisher {
             return Err(Error::RendererDisconnected);
         }
 
-        let filter = self.transform.prepare(filter)?;
+        let filter = self
+            .transform
+            .get_or_insert_with(|| self.plan.filter_transform())
+            .prepare(filter)?;
 
         self.publish(filter).map_err(|error| error.reason)
     }
@@ -75,8 +81,9 @@ impl FilterPublisher {
     /// Validate and publish a filter that is already prepared, for example
     /// one cached or prepared by a separate [`FilterTransform`].
     ///
-    /// This also reclaims returned filters. Invalid updates retain ownership
-    /// in the error and leave the existing pending update unchanged.
+    /// This reclaims returned filters without allocating an FFT workspace.
+    /// Invalid updates retain ownership in the error and leave the existing
+    /// pending update unchanged.
     pub fn publish(&mut self, filter: PreparedFilter) -> Result<(), FilterUpdateError> {
         self.reclaim();
 
@@ -87,7 +94,7 @@ impl FilterPublisher {
             });
         }
 
-        if let Err(reason) = self.options.validate_filter(&self.transform.plan, &filter) {
+        if let Err(reason) = self.options.validate_filter(&self.plan, &filter) {
             return Err(FilterUpdateError { reason, filter });
         }
 
@@ -117,7 +124,7 @@ impl FilterPublisher {
 impl fmt::Debug for FilterPublisher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FilterPublisher")
-            .field("plan", &self.transform.plan)
+            .field("plan", &self.plan)
             .field("connected", &self.is_connected())
             .finish_non_exhaustive()
     }
@@ -149,10 +156,8 @@ impl RealtimeRenderer {
     /// Bind `renderer` to a new publisher that can hold `return_capacity`
     /// returned filters.
     ///
-    /// 1. Drop spare and retired filters now, rather than leaving them for
-    ///    the audio thread to return.
-    /// 2. Allocate the shared mailbox and the return queue.
-    /// 3. Give the publisher its own FFT workspace and the renderer's policies.
+    /// Drop spare and retired filters before binding the endpoints so the
+    /// audio thread never has to return them.
     fn with_return_capacity(
         mut renderer: Renderer,
         return_capacity: usize,
@@ -168,7 +173,8 @@ impl RealtimeRenderer {
         let (returned, returns) = HeapRb::new(return_capacity).split();
 
         let publisher = FilterPublisher {
-            transform: renderer.plan().filter_transform(),
+            plan: renderer.plan().clone(),
+            transform: None,
             options: renderer.options(),
             mailbox: Arc::clone(&mailbox),
             returned: returns,
@@ -314,6 +320,12 @@ struct Mailbox {
 impl Mailbox {
     /// Transfer the incoming owner's strong reference into the slot and take the old one.
     fn replace(&self, filter: Option<PreparedFilter>) -> Option<PreparedFilter> {
+        // Only the swap transfers ownership. A publication racing an empty
+        // check stays pending for the next partition.
+        if filter.is_none() && self.pending.load(Ordering::Relaxed).is_null() {
+            return None;
+        }
+
         let new = filter.map_or(ptr::null_mut(), |filter| Arc::into_raw(filter.0).cast_mut());
         let old = self.pending.swap(new, Ordering::AcqRel);
 

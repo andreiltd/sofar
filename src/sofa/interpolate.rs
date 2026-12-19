@@ -5,60 +5,39 @@
 
 use arrayvec::ArrayVec;
 
+use crate::filter::Filter;
+
 use super::kdtree::Point3;
 use super::neighbors::Neighborhood;
 use super::reader::Hrtf;
 
-/// Interpolated HRTF filter result.
-#[derive(Debug, Clone)]
-pub struct InterpolatedFilter {
-    /// Left channel impulse response.
-    pub left: Vec<f32>,
-    /// Right channel impulse response.
-    pub right: Vec<f32>,
-    /// Left channel delay in samples.
-    pub delay_left: f32,
-    /// Right channel delay in samples.
-    pub delay_right: f32,
-}
-
-/// Interpolate HRTF filter at a given position.
+/// Write interpolated taps into `filter` and return the per-ear delays in samples.
 ///
-/// Uses inverse distance weighting to combine the nearest measurement
-/// with up to 6 directional neighbors.
-///
-/// # Arguments
-/// * `hrtf` - The HRTF data
-/// * `neighborhood` - Precomputed neighbor relationships
-/// * `nearest_idx` - Index of the nearest measurement
-/// * `position` - The query position in cartesian coordinates
-///
-/// # Returns
-/// An interpolated filter, or None if the data is invalid.
-pub fn interpolate(
+/// Copy exact matches directly. Otherwise blend the nearest measurement and
+/// its directional neighbors using normalized inverse-distance weights.
+pub(crate) fn interpolate(
     hrtf: &Hrtf,
     neighborhood: &Neighborhood,
     nearest_idx: usize,
     position: &Point3,
-) -> Option<InterpolatedFilter> {
+    filter: &mut Filter,
+) -> Option<(f32, f32)> {
     let dims = hrtf.dimensions();
-    let n = dims.n as usize;
-    let r = dims.r as usize;
-    let m = dims.m as usize;
     let c = dims.c as usize;
 
-    if r < 2 || nearest_idx >= m {
+    if dims.r < 2 || nearest_idx >= dims.m as usize {
         return None;
     }
 
-    let ir_values = &hrtf.data_ir.values;
     let source_pos = &hrtf.source_position.values;
 
     // Get the nearest position
     let nearest_offset = nearest_idx * c;
+
     if nearest_offset + 2 >= source_pos.len() {
         return None;
     }
+
     let nearest_pos: Point3 = [
         source_pos[nearest_offset],
         source_pos[nearest_offset + 1],
@@ -70,7 +49,7 @@ pub fn interpolate(
 
     // If very close (exact match), just return the nearest filter
     if nearest_dist < 1e-6 {
-        return extract_filter(hrtf, nearest_idx, n, r);
+        return copy_measurement(hrtf, nearest_idx, filter);
     }
 
     // Get neighbors
@@ -108,45 +87,40 @@ pub fn interpolate(
 
     // Compute weight sum for normalization
     let weight_sum: f32 = points.iter().map(|(_, w)| w).sum();
+
     if weight_sum < 1e-10 {
-        return extract_filter(hrtf, nearest_idx, n, r);
+        return copy_measurement(hrtf, nearest_idx, filter);
     }
 
-    // Initialize result
-    let mut left = vec![0.0f32; n];
-    let mut right = vec![0.0f32; n];
+    filter.left.fill(0.0);
+    filter.right.fill(0.0);
+
     let global_delays = hrtf.global_delays();
     let (mut delay_left, mut delay_right) = global_delays.unwrap_or_default();
 
-    // Weighted sum of filters
-    for (idx, weight) in &points {
+    for &(idx, weight) in &points {
         let norm_weight = weight / weight_sum;
 
-        // IR offsets: data_ir is M * R * N
-        let ir_offset_left = idx * r * n;
-        let ir_offset_right = ir_offset_left + n;
-
-        // Add weighted IR values
-        if ir_offset_right + n <= ir_values.len() {
-            for i in 0..n {
-                left[i] += ir_values[ir_offset_left + i] * norm_weight;
-                right[i] += ir_values[ir_offset_right + i] * norm_weight;
-            }
+        if let Some((left, right)) = stereo_taps(hrtf, idx) {
+            add_weighted(&mut filter.left, left, norm_weight);
+            add_weighted(&mut filter.right, right, norm_weight);
         }
 
         if global_delays.is_none() {
-            let (left, right) = hrtf.delays_at(*idx);
+            let (left, right) = hrtf.delays_at(idx);
             delay_left += left * norm_weight;
             delay_right += right * norm_weight;
         }
     }
 
-    Some(InterpolatedFilter {
-        left,
-        right,
-        delay_left,
-        delay_right,
-    })
+    Some((delay_left, delay_right))
+}
+
+/// Accumulate only the taps that fit in this ear's output buffer.
+fn add_weighted(output: &mut [f32], taps: &[f32], weight: f32) {
+    for (out, &tap) in output.iter_mut().zip(taps) {
+        *out += tap * weight;
+    }
 }
 
 /// Add the closer neighbor from a directional pair to the points list.
@@ -185,48 +159,32 @@ fn add_closer_neighbor(
     }
 }
 
-/// Extract a single filter without interpolation.
-fn extract_filter(hrtf: &Hrtf, idx: usize, n: usize, r: usize) -> Option<InterpolatedFilter> {
-    let ir_values = &hrtf.data_ir.values;
+/// Borrow the first two receivers of a measurement from the M × R × N tap array.
+fn stereo_taps(hrtf: &Hrtf, idx: usize) -> Option<(&[f32], &[f32])> {
+    let n = hrtf.filter_len();
+    let offset = idx * hrtf.r() as usize * n;
+    let taps = hrtf.data_ir.values.get(offset..offset + 2 * n)?;
 
-    let ir_offset_left = idx * r * n;
-    let ir_offset_right = ir_offset_left + n;
+    Some(taps.split_at(n))
+}
 
-    if ir_offset_right + n > ir_values.len() {
-        return None;
+/// Copy one measurement's taps and return the per-ear delays in samples.
+pub(crate) fn copy_measurement(hrtf: &Hrtf, idx: usize, filter: &mut Filter) -> Option<(f32, f32)> {
+    let (left, right) = stereo_taps(hrtf, idx)?;
+
+    for (output, taps) in [(&mut filter.left, left), (&mut filter.right, right)] {
+        let len = output.len().min(taps.len());
+        output[..len].copy_from_slice(&taps[..len]);
+        output[len..].fill(0.0);
     }
 
-    let left = ir_values[ir_offset_left..ir_offset_left + n].to_vec();
-    let right = ir_values[ir_offset_right..ir_offset_right + n].to_vec();
-    let (delay_left, delay_right) = hrtf.delays_at(idx);
-
-    Some(InterpolatedFilter {
-        left,
-        right,
-        delay_left,
-        delay_right,
-    })
+    Some(hrtf.delays_at(idx))
 }
 
 /// Calculate euclidean distance between two points.
 #[inline]
 fn distance(a: &Point3, b: &Point3) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
-}
-
-/// Get filter without interpolation, using nearest neighbor only.
-///
-/// # Arguments
-/// * `hrtf` - The HRTF data
-/// * `nearest_idx` - Index of the nearest measurement
-///
-/// # Returns
-/// The filter at the given index, or None if invalid.
-pub fn get_filter_nointerp(hrtf: &Hrtf, nearest_idx: usize) -> Option<InterpolatedFilter> {
-    let dims = hrtf.dimensions();
-    let n = dims.n as usize;
-    let r = dims.r as usize;
-    extract_filter(hrtf, nearest_idx, n, r)
 }
 
 #[cfg(test)]

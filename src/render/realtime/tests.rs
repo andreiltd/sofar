@@ -125,7 +125,7 @@ fn into_realtime_preserves_configuration_and_installed_filters() {
 
     assert_eq!(publisher.options, options);
     assert_eq!(renderer.renderer.options(), options);
-    assert!(Arc::ptr_eq(&plan.0, &publisher.transform.plan.0));
+    assert!(Arc::ptr_eq(&plan.0, &publisher.plan.0));
     assert!(Arc::ptr_eq(&plan.0, &renderer.plan().0));
 
     // The spare is released during conversion instead of on the audio thread.
@@ -143,6 +143,22 @@ fn into_realtime_preserves_configuration_and_installed_filters() {
     assert_eq!(renderer.renderer.engine.owned_filters(), 1);
 }
 
+/// Prepared updates need no publisher workspace, even before switching to raw filters.
+#[test]
+fn publisher_defers_fft_workspace_until_first_time_domain_filter() {
+    let (plan, mut publisher, mut renderer) = RealtimeTest::default().build();
+
+    publisher.publish(prepare(&plan, 0.5)).unwrap();
+
+    assert_eq!(render(&mut renderer), [0.5; 4]);
+    assert!(publisher.transform.is_none());
+
+    publisher.publish_filter(&gain_filter(0.25)).unwrap();
+
+    assert_eq!(render(&mut renderer), [0.25; 4]);
+    assert!(publisher.transform.is_some());
+}
+
 #[test]
 fn publish_filter_prepares_validates_and_applies_updates() {
     let (_, mut publisher, mut renderer) = RealtimeTest::default().max_delay(8).build();
@@ -154,20 +170,20 @@ fn publish_filter_prepares_validates_and_applies_updates() {
     let mut delayed = gain_filter(1.0);
     delayed.ldelay = 9.0 / SAMPLE_RATE;
 
-    assert!(matches!(
+    assert_matches!(
         publisher.publish_filter(&delayed),
         Err(Error::DelayExceedsCapacity {
             delay_samples: 9,
             max_samples: 8
         })
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         publisher.publish_filter(&Filter::new(2)),
         Err(Error::InvalidFilterLength {
             actual: 2,
             expected: 1
         })
-    ));
+    );
 
     delayed.ldelay = 8.0 / SAMPLE_RATE;
     publisher.publish_filter(&delayed).unwrap();
@@ -213,6 +229,7 @@ fn publisher_reports_disconnection_before_preparing() {
         publisher.publish_filter(&Filter::new(2)),
         Err(Error::RendererDisconnected)
     );
+    assert!(publisher.transform.is_none());
 }
 
 #[test]
@@ -325,7 +342,7 @@ fn rejected_updates_leave_the_valid_pending_owner_untouched() {
         .publish(prepare(&incompatible_plan, 1.0))
         .unwrap_err();
 
-    assert!(matches!(
+    assert_matches!(
         error.reason,
         Error::IncompatiblePreparedFilter {
             mismatch: PreparedFilterMismatch::PartitionLength {
@@ -333,7 +350,7 @@ fn rejected_updates_leave_the_valid_pending_owner_untouched() {
                 renderer: 4
             }
         }
-    ));
+    );
 
     let mut delayed = Filter::new(1);
     delayed.ldelay = 9.0 / plan.sample_rate();
@@ -342,7 +359,7 @@ fn rejected_updates_leave_the_valid_pending_owner_untouched() {
         .publish(plan.filter_transform().prepare(&delayed).unwrap())
         .unwrap_err();
 
-    assert!(matches!(error.reason, Error::DelayExceedsCapacity { .. }));
+    assert_matches!(error.reason, Error::DelayExceedsCapacity { .. });
     assert_eq!(render(&mut renderer), [0.5; 4]);
 }
 
@@ -383,7 +400,7 @@ fn either_shutdown_order_releases_all_filter_storage() {
 
             let error = publisher.publish(prepare(&plan, 0.25)).unwrap_err();
 
-            assert!(matches!(error.reason, Error::RendererDisconnected));
+            assert_matches!(error.reason, Error::RendererDisconnected);
             drop(publisher);
         }
 

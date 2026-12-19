@@ -6,7 +6,6 @@ links = "mysofa"
 build = "build.rs"
 license = "MIT"
 repository = "https://github.com/andreiltd/sofar"
-homepage = "https://github.com/andreiltd/sofar"
 description = "Low level binding for libmysofa library"
 authors = ["Tomasz Andrzejak <andreiltd@gmail.com>"]
 categories = ["external-ffi-bindings"]
@@ -21,6 +20,3 @@ system-deps = "10.0.0"
 
 [package.metadata.system-deps]
 libmysofa = "1.3"
-
-[package.metadata.cargo-machete]
-ignored = ["libz-sys"]

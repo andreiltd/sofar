@@ -312,8 +312,9 @@ impl Renderer {
     /// a [`RealtimeRenderer`] for the audio callback.
     ///
     /// The renderer keeps its policies, installed filters, and processing
-    /// history. Conversion allocates the update queues and the publisher's
-    /// preparation buffers, so call it outside the audio callback.
+    /// history. Conversion allocates the mailbox and return queue, so call it
+    /// outside the audio callback. The publisher allocates FFT scratch only
+    /// when using [`FilterPublisher::publish_filter`].
     ///
     /// ```
     /// use sofar::filter::Filter;

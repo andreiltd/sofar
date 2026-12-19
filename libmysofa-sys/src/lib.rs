@@ -4,6 +4,9 @@
 
 use std::os::raw::{c_char, c_int, c_long, c_short, c_uint, c_ulong, c_void};
 
+// The bundled libmysofa calls zlib from C rather than through Rust bindings.
+use libz_sys as _;
+
 pub const MYSOFA_DEFAULT_NEIGH_STEP_ANGLE: f64 = 0.5;
 pub const MYSOFA_DEFAULT_NEIGH_STEP_RADIUS: f64 = 0.01;
 

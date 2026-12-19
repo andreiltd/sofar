@@ -111,7 +111,8 @@ impl PreparedFilter {
         self.0.layout.sample_rate
     }
 
-    /// Left and right delays in samples, rounded toward zero.
+    /// Left and right delays in samples. Whole-sample delays survive conversion
+    /// to seconds and back. Fractional delays round toward zero.
     pub fn delay_samples(&self) -> [usize; 2] {
         self.0.delays
     }
@@ -278,7 +279,7 @@ impl RendererPlan {
     }
 }
 
-/// Convert a filter delay to whole samples, rounding toward zero.
+/// Preserve whole-sample delays and truncate fractional ones toward zero.
 fn delay_samples(delay_seconds: f32, sample_rate: f32) -> Result<usize, Error> {
     let samples = delay_seconds * sample_rate;
 
@@ -286,13 +287,21 @@ fn delay_samples(delay_seconds: f32, sample_rate: f32) -> Result<usize, Error> {
         return Err(Error::InvalidDelay { delay_seconds });
     }
 
+    // Multiplying back can undershoot by one ULP. Recover the next sample
+    // only if the reader would encode it as exactly these f32 seconds.
+    let upper = samples.ceil();
+
+    if samples < upper && upper / sample_rate == delay_seconds {
+        return Ok(upper as usize);
+    }
+
     Ok(samples as usize)
 }
 
 /// Convert a maximum delay to whole samples, rounding up.
 ///
-/// Rounding up keeps every filter delay that is at most `delay_seconds` within
-/// the capacity, because [`delay_samples`] rounds toward zero.
+/// The ceiling covers both truncated fractional delays and whole samples
+/// recovered by [`delay_samples`].
 pub(super) fn delay_capacity(delay_seconds: f32, sample_rate: f32) -> Result<usize, Error> {
     let samples = (delay_seconds * sample_rate).ceil();
 

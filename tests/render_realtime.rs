@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::sync::mpsc::sync_channel;
 
 use sofar::filter::Filter;
+use sofar::reader::OpenOptions;
 use sofar::render::{FilterTransition, Renderer, RendererPlan};
 
 /// Thread-local allocation and deallocation counts for a measured operation.
@@ -94,6 +95,44 @@ fn plan() -> RendererPlan {
         .with_partition_len(4)
         .build()
         .unwrap()
+}
+
+/// Moving off a measured position must replace the previous taps without allocating.
+#[test]
+fn interpolation_reuses_filter_storage() {
+    let sofa = OpenOptions::new()
+        .normalized(false)
+        .open_data(include_bytes!("data/netcdf4_global_delay.sofa"))
+        .unwrap();
+
+    let mut filter = Filter::new(sofa.filter_len());
+
+    without_allocations(|| sofa.filter(1.0, 0.0, 0.0, &mut filter));
+    assert_eq!(filter.left.as_ref(), [1.0, 0.0]);
+
+    without_allocations(|| sofa.filter(1.5, 0.0, 0.0, &mut filter));
+    assert_eq!(filter.left.as_ref(), [0.5, 0.5]);
+    assert_eq!(filter.right.as_ref(), [0.5, 0.5]);
+}
+
+/// Nearest-neighbor lookup copies each ear directly, truncating or padding as needed.
+#[test]
+fn nearest_lookup_reuses_filter_storage() {
+    let sofa = OpenOptions::new()
+        .normalized(false)
+        .open_data(include_bytes!("data/netcdf4_mixed_endian.sofa"))
+        .unwrap();
+
+    let mut filter = Filter {
+        left: Box::new([f32::NAN]),
+        right: Box::new([f32::NAN; 3]),
+        ldelay: 0.0,
+        rdelay: 0.0,
+    };
+
+    without_allocations(|| sofa.filter_nointerp(0.0, 1.0, 0.0, &mut filter));
+    assert_eq!(filter.left.as_ref(), [0.375]);
+    assert_eq!(filter.right.as_ref(), [-0.125, 0.875, 0.0]);
 }
 
 #[test]
