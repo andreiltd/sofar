@@ -159,6 +159,90 @@ fn publisher_defers_fft_workspace_until_first_time_domain_filter() {
     assert!(publisher.transform.is_some());
 }
 
+/// Staging a filter must not replace a pending update or create a second FFT workspace.
+#[test]
+fn prepare_with_leaves_publication_to_the_caller() {
+    let (plan, mut publisher, mut renderer) = RealtimeTest::default().build();
+    let mut transform = plan.filter_transform();
+    publisher.publish(prepare(&plan, 0.5)).unwrap();
+
+    let mut filter = gain_filter(0.25);
+    filter.ldelay = -1.0 / SAMPLE_RATE;
+    filter.rdelay = 3.0 / SAMPLE_RATE;
+
+    let staged = publisher.prepare_with(&mut transform, &filter).unwrap();
+
+    assert_eq!(staged.delay_samples(), [0, 0]);
+    assert!(publisher.transform.is_none());
+    assert_eq!(render(&mut renderer), [0.5; 4]);
+
+    publisher.publish(staged).unwrap();
+    assert_eq!(render(&mut renderer), [0.25; 4]);
+}
+
+/// A shared transform must respect the receiving renderer's delay capacity.
+#[test]
+fn prepare_with_checks_delays_before_publication() {
+    let (_, mut publisher, _renderer) = RealtimeTest::default().max_delay(8).build();
+    let mut transform = plan().filter_transform();
+    let mut filter = gain_filter(1.0);
+    filter.ldelay = 8.0 / SAMPLE_RATE;
+
+    let staged = publisher.prepare_with(&mut transform, &filter).unwrap();
+    assert_eq!(staged.delay_samples(), [8, 0]);
+
+    filter.rdelay = 9.0 / SAMPLE_RATE;
+
+    assert_matches!(
+        publisher.prepare_with(&mut transform, &filter),
+        Err(Error::DelayExceedsCapacity {
+            delay_samples: 9,
+            max_samples: 8
+        })
+    );
+}
+
+/// Incompatible FFT layouts must be rejected before writing any spectra.
+#[test]
+fn prepare_with_rejects_an_incompatible_transform() {
+    let (_, mut publisher, _renderer) = RealtimeTest::default().build();
+    let mut transform = RendererPlan::builder(1)
+        .with_sample_rate(SAMPLE_RATE)
+        .with_partition_len(8)
+        .build()
+        .unwrap()
+        .filter_transform();
+
+    assert_matches!(
+        publisher.prepare_with(&mut transform, &gain_filter(1.0)),
+        Err(Error::IncompatiblePreparedFilter {
+            mismatch: PreparedFilterMismatch::PartitionLength {
+                filter: 8,
+                renderer: 4
+            }
+        })
+    );
+}
+
+/// Retiring a clone does not give the publisher exclusive access to the cached filter.
+#[test]
+fn preparing_an_update_preserves_cached_filters() {
+    let (plan, mut publisher, mut renderer) = RealtimeTest::default().build();
+    let cached = prepare(&plan, 0.5);
+
+    publisher.publish(cached.clone()).unwrap();
+    assert_eq!(render(&mut renderer), [0.5; 4]);
+
+    publisher.publish_filter(&gain_filter(0.25)).unwrap();
+    assert_eq!(render(&mut renderer), [0.25; 4]);
+
+    publisher.publish_filter(&gain_filter(1.0)).unwrap();
+    assert_eq!(render(&mut renderer), [1.0; 4]);
+
+    publisher.publish(cached).unwrap();
+    assert_eq!(render(&mut renderer), [0.5; 4]);
+}
+
 #[test]
 fn publish_filter_prepares_validates_and_applies_updates() {
     let (_, mut publisher, mut renderer) = RealtimeTest::default().max_delay(8).build();
@@ -216,7 +300,7 @@ fn publishing_non_finite_tap_preserves_pending_crossfade() {
 
 #[test]
 fn publisher_reports_disconnection_before_preparing() {
-    let (_, mut publisher, renderer) = RealtimeTest::default().build();
+    let (plan, mut publisher, renderer) = RealtimeTest::default().build();
 
     assert!(publisher.is_connected());
 
@@ -227,6 +311,10 @@ fn publisher_reports_disconnection_before_preparing() {
     // The invalid length would fail preparation, but disconnection is checked first.
     assert_matches!(
         publisher.publish_filter(&Filter::new(2)),
+        Err(Error::RendererDisconnected)
+    );
+    assert_matches!(
+        publisher.prepare_with(&mut plan.filter_transform(), &Filter::new(2)),
         Err(Error::RendererDisconnected)
     );
     assert!(publisher.transform.is_none());

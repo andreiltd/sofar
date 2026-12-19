@@ -194,6 +194,28 @@ fn measurement_delays_follow_the_selected_position() {
 /// and a single I × R delay row of [3, 7] samples at 48 kHz.
 const GLOBAL_DELAY: &[u8] = include_bytes!("data/netcdf4_global_delay.sofa");
 
+/// Doubling the reader's rate must double both the tap count and the prepared delays.
+#[cfg(feature = "dsp")]
+#[test]
+fn renderer_plan_follows_resampled_filters() {
+    use sofar::render::RendererPlan;
+
+    let sofa = OpenOptions::new()
+        .sample_rate(96_000.0)
+        .normalized(false)
+        .open_data(GLOBAL_DELAY)
+        .unwrap();
+
+    let mut filter = sofa.new_filter();
+    sofa.filter_nointerp(1.0, 0.0, 0.0, &mut filter);
+
+    let plan = RendererPlan::builder_for(&sofa).build().unwrap();
+    let prepared = plan.filter_transform().prepare(&filter).unwrap();
+
+    assert_eq!(prepared.filter_len(), 4);
+    assert_eq!(prepared.delay_samples(), [6, 14]);
+}
+
 /// Two measurements do not turn a global stereo pair into two mono delays.
 #[test]
 fn global_delays_at_measured_positions() {

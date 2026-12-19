@@ -2,7 +2,7 @@
 
 use std::assert_matches;
 
-use sofar::reader::{Filter, OpenOptions, Sofar};
+use sofar::reader::{Filter, Hrtf, Lookup, OpenOptions, Sofar};
 #[cfg(feature = "dsp")]
 use sofar::render::{Renderer, RendererPlan};
 
@@ -583,13 +583,17 @@ fn sofa_attributes() {
     let sofa =
         Sofar::open(test_path("MIT_KEMAR_normal_pinna.sofa")).expect("Failed to open SOFA file");
 
-    let hrtf = sofa.hrtf();
+    let hrtf: &Hrtf = sofa.hrtf();
+    let lookup: &Lookup = sofa.lookup();
 
     // Standard SOFA attributes should be present
     assert_eq!(hrtf.r(), 2, "Should have 2 receivers (binaural)");
     assert!(hrtf.m() > 0, "Should have measurements");
     assert!(hrtf.n() > 0, "Should have filter samples");
     assert!(hrtf.sample_rate() > 0.0, "Should have valid sample rate");
+
+    let front = lookup.find(&[1.0, 0.0, 0.0]).unwrap();
+    assert!(front < hrtf.m() as usize);
 }
 
 #[cfg(feature = "dsp")]
@@ -601,15 +605,13 @@ fn renderer_with_sofa() {
         .open(format!("{SHARE_DIR}/default.sofa"))
         .expect("Failed to open SOFA file");
 
-    let filt_len = sofa.filter_len();
-    let mut filter = Filter::new(filt_len);
+    let mut filter = sofa.new_filter();
     sofa.filter(1.0, 0.0, 0.0, &mut filter);
 
     let partition_len = 64;
     let block_len = partition_len * 4;
 
-    let plan = RendererPlan::builder(filt_len)
-        .with_sample_rate(44100.0)
+    let plan = RendererPlan::builder_for(&sofa)
         .with_partition_len(partition_len)
         .build()
         .expect("Failed to build renderer plan");
@@ -644,8 +646,7 @@ fn verify_spatial_rendering() {
         .open("libmysofa-sys/libmysofa/share/default.sofa")
         .expect("Failed to open SOFA file");
 
-    let filt_len = sofa.filter_len();
-    let mut filter = Filter::new(filt_len);
+    let mut filter = sofa.new_filter();
 
     // Front: should have similar L/R
     sofa.filter(1.0, 0.0, 0.0, &mut filter);
@@ -701,8 +702,7 @@ fn verify_rendered_positions(sofa: &Sofar, filter: &mut Filter) {
     let partition_len = 64;
     let block_len = partition_len * 4;
 
-    let plan = RendererPlan::builder(sofa.filter_len())
-        .with_sample_rate(44100.0)
+    let plan = RendererPlan::builder_for(sofa)
         .with_partition_len(partition_len)
         .build()
         .unwrap();

@@ -83,9 +83,9 @@ impl Engine {
     ///    workspaces, which hold no state between partitions.
     /// 4. Install it, keeping the displaced filter as the next spare.
     pub fn set_filter(&mut self, filter: &Filter) -> Result<(), Error> {
-        let delays = self.plan.validate_time_domain_filter(filter)?;
-
-        self.options.validate_delays(delays)?;
+        let delays = self
+            .plan
+            .validate_time_domain_filter(filter, Some(self.options))?;
 
         let mut storage = self
             .take_reusable()

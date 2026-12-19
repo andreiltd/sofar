@@ -53,8 +53,9 @@ impl RendererBuilder {
     /// rate. Filters with longer delays are rejected with
     /// [`Error::DelayExceedsCapacity`] and leave the renderer unchanged.
     ///
-    /// [`Sofar::max_delay`](crate::reader::Sofar::max_delay) returns a limit
-    /// that accepts every filter from a SOFA file.
+    /// For SOFA files with finite, nonnegative delays, use
+    /// [`Sofar::max_delay`](crate::reader::Sofar::max_delay) as the limit.
+    /// Enabling delays rejects negative values even if the limit is zero.
     pub fn with_max_delay(mut self, seconds: f32) -> Self {
         self.max_delay = Some(seconds);
 
