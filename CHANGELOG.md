@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2](https://github.com/andreiltd/sofar/compare/sofar-v0.4.1...sofar-v0.4.2) - 2026-12-19
+
+### Added
+
+- simplify filter and renderer setup from a SOFA reader ([#80](https://github.com/andreiltd/sofar/pull/80))
+
+### Other
+
+- *(deps)* bump dtolnay/rust-toolchain ([#74](https://github.com/andreiltd/sofar/pull/74))
+- *(deps)* bump taiki-e/install-action from 2.90.12 to 2.90.19 ([#75](https://github.com/andreiltd/sofar/pull/75))
+- checkout submodules in release PR job ([#78](https://github.com/andreiltd/sofar/pull/78))
+- eliminate temporary allocations during HRTF lookup ([#77](https://github.com/andreiltd/sofar/pull/77))
+- *(deps)* update system-deps requirement from 9.0.0 to 10.0.0 ([#76](https://github.com/andreiltd/sofar/pull/76))
+
 ## [0.4.1](https://github.com/andreiltd/sofar/compare/sofar-v0.4.0...sofar-v0.4.1) - 2026-12-10
 
 ### Fixed
